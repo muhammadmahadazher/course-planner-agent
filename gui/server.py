@@ -30,10 +30,10 @@ SESSION_COOKIE_NAME = "cp_uid"
 
 
 def _public_url_for(request: Request, route_name: str) -> str:
-    """Resolve public callback URL, respecting X-Forwarded-Proto on Render/HTTPS reverse proxies."""
+    """Resolve public callback URL, respecting X-Forwarded-Proto on HTTPS reverse proxies."""
     url = str(request.url_for(route_name))
     forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if forwarded_proto == "https" and url.startswith("http://"):
+    if url.startswith("http://") and (forwarded_proto == "https" or ".hf.space" in url or ".onrender.com" in url):
         url = "https://" + url[len("http://") :]
     return url
 
@@ -42,7 +42,7 @@ def _public_authorization_response_url(request: Request) -> str:
     """Resolve current callback URL with https scheme when behind an HTTPS reverse proxy."""
     url = str(request.url)
     forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if forwarded_proto == "https" and url.startswith("http://"):
+    if url.startswith("http://") and (forwarded_proto == "https" or ".hf.space" in url or ".onrender.com" in url):
         url = "https://" + url[len("http://") :]
     return url
 
@@ -85,12 +85,16 @@ def create_app(app_config: AppConfig | None = None) -> FastAPI:
         request.state.user_key = uid
         response = await call_next(request)
         if created_uid:
-            is_https = (request.headers.get("x-forwarded-proto") or "").lower().startswith("https") or request.url.scheme == "https"
+            is_https = (
+                (request.headers.get("x-forwarded-proto") or "").lower().startswith("https")
+                or request.url.scheme == "https"
+                or ".hf.space" in str(request.url)
+            )
             response.set_cookie(
                 key=SESSION_COOKIE_NAME,
                 value=uid,
                 httponly=True,
-                samesite="lax",
+                samesite="none" if is_https else "lax",
                 secure=is_https,
                 max_age=60 * 60 * 24 * 30,
             )
