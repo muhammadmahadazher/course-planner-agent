@@ -58,8 +58,17 @@ class AppConfig:
     )
     google_client_id: str = field(default_factory=lambda: os.getenv("GOOGLE_CLIENT_ID", "").strip())
     google_client_secret: str = field(default_factory=lambda: os.getenv("GOOGLE_CLIENT_SECRET", "").strip())
+    oauth_relay_url: str = field(
+        default_factory=lambda: os.getenv("OAUTH_RELAY_URL", "").strip().rstrip("/")
+    )
+    multi_user_sessions: bool = field(
+        default_factory=lambda: (
+            os.getenv("MULTI_USER_SESSIONS", "").strip().lower() in {"1", "true", "yes"}
+            or os.getenv("RENDER", "").strip().lower() in {"1", "true", "yes"}
+        )
+    )
     app_host: str = field(default_factory=lambda: os.getenv("APP_HOST", "127.0.0.1").strip() or "127.0.0.1")
-    app_port: int = field(default_factory=lambda: int(os.getenv("APP_PORT", "8000")))
+    app_port: int = field(default_factory=lambda: int(os.getenv("PORT") or os.getenv("APP_PORT", "8000")))
     max_upload_bytes: int = 25 * 1024 * 1024  # 25 MB hard safety cap
     max_agent_turns: int = 24
 
@@ -94,7 +103,7 @@ class AppConfig:
         resolved = p if p.is_absolute() else (self.project_root / p)
         if resolved.exists():
             return resolved
-        # Auto-detect Google Cloud's default downloaded filename (client_secret_*.json)
+        # auto-detect google cloud's default downloaded filename (client_secret_*.json)
         for candidate in sorted(self.project_root.glob("client_secret*.json")):
             if candidate.is_file():
                 return candidate
@@ -106,6 +115,26 @@ class AppConfig:
         p = Path(raw)
         return p if p.is_absolute() else (self.project_root / p)
 
+    @property
+    def sessions_dir(self) -> Path:
+        return self.runtime_dir / "sessions"
+
+    def session_token_file(self, user_key: str | None = None) -> Path:
+        if not self.multi_user_sessions or not user_key:
+            return self.token_file
+        safe = "".join(c for c in user_key if c.isalnum() or c in "-_")[:48] or "anon"
+        d = self.sessions_dir / safe
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "token.json"
+
+    def session_sandbox_file(self, user_key: str | None = None) -> Path:
+        if not self.multi_user_sessions or not user_key:
+            return self.sandbox_calendar_file
+        safe = "".join(c for c in user_key if c.isalnum() or c in "-_")[:48] or "anon"
+        d = self.sessions_dir / safe
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "sandbox_calendar.json"
+
     def ensure_directories(self) -> None:
         for directory in (
             self.runtime_dir,
@@ -113,6 +142,7 @@ class AppConfig:
             self.converted_dir,
             self.exports_dir,
             self.demos_dir,
+            self.sessions_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 

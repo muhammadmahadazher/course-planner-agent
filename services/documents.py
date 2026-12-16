@@ -590,7 +590,7 @@ def convert_word_to_pdf(registry: FileRegistry, file_id: str) -> dict[str, Any]:
     converter_used = None
     lo_bin = _find_libreoffice_binary()
 
-    # Tier 1: LibreOffice headless if installed
+    # tier 1: libreoffice headless if installed
     if lo_bin:
         lo_out_dir = out_dir / f"lo_{uuid.uuid4().hex[:8]}"
         lo_pdf = _convert_via_libreoffice(src_path, lo_out_dir, lo_bin)
@@ -601,7 +601,7 @@ def convert_word_to_pdf(registry: FileRegistry, file_id: str) -> dict[str, Any]:
         else:
             shutil.rmtree(lo_out_dir, ignore_errors=True)
 
-    # Tier 2: Pure-Python python-docx + reportlab for .docx (always available everywhere!)
+    # tier 2: pure-python python-docx + reportlab for .docx (always available everywhere!)
     if converter_used is None:
         if detected == "docx":
             try:
@@ -723,7 +723,7 @@ def extract_pdf_text(registry: FileRegistry, file_id: str, max_chars: int = 4500
                         page_parts.append(f"\n[Table {t_idx} on Page {idx}]\n{md_tbl}")
                 pages_output.append("\n".join(page_parts))
     except Exception:
-        # Fallback to pypdf text extraction
+        # fallback to pypdf text extraction
         from pypdf import PdfReader
 
         reader = PdfReader(str(pdf_path))

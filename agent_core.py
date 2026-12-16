@@ -1,50 +1,3 @@
-"""
-================================================================================
-COURSE PLANNER AI AGENT — COMPLETE SINGLE-FILE AGENT CORE (`agent_core.py`)
-================================================================================
-
-This single file contains the ENTIRE autonomous AI Agent logic so readers and
-evaluators can inspect how the agent thinks, branches across scenarios, invokes
-multiple tools, self-corrects conflicts, and tracks live API/tool call metrics
-without jumping across many files.
-
-Supporting infrastructure (Google Calendar OAuth2, PDF/Word file conversion,
-conflict math, and the Web UI) is kept cleanly separated in `services/` and `gui/`.
-
---------------------------------------------------------------------------------
-SCENARIO-TO-TOOL ROUTING MATRIX (Why this is an AI Agent, NOT a plain function)
---------------------------------------------------------------------------------
-Scenario 1 — Standard PDF Syllabus
-  inspect_uploaded_file -> extract_pdf_text -> get_current_datetime +
-  get_calendar_status -> list_calendar_events -> analyze_schedule_and_conflicts
-  -> create_calendar_events_batch (with email reminders) -> export_schedule_ics
-
-Scenario 2 — Microsoft Word (.docx / .doc) Syllabus
-  inspect_uploaded_file (detects requires_pdf_conversion=True) ->
-  convert_word_to_pdf -> extract_pdf_text (on converted PDF) -> ... -> schedule
-
-Scenario 3 — Scanned / Image-Only PDF
-  inspect_uploaded_file -> extract_pdf_text (flags is_scanned_pdf=True) ->
-  extract_scanned_pdf_with_gemini (multimodal OCR fallback) -> ... -> schedule
-
-Scenario 4 — Invalid, Spoofed, Encrypted, or Non-Syllabus File (Edge Cases)
-  inspect_uploaded_file (fails magic-byte/size/encryption check) -> STOP early
-  OR extract_pdf_text (reads cafe receipt/invoice) -> Semantic refusal -> STOP
-  (0 calendar events created; calendar stays clean!)
-
-Scenario 5 — Multi-Course Overlapping Semester / 1-Minute Sprint
-  Parallel inspect_uploaded_file on N files -> convert any .docx -> extract all
-  -> list_calendar_events -> analyze_schedule_and_conflicts (detects overlaps /
-  same-day exam crunches / missing study prep) -> SELF-CORRECT schedule loop ->
-  re-verify ok=True -> create_calendar_events_batch -> export_schedule_ics
-
-Scenario 6 — Conversational Follow-Up Edits (Stateful Session)
-  User says "Move Quiz 1 earlier" or "Clear SE-305 events" ->
-  list_calendar_events -> update_calendar_event / delete_calendar_event /
-  clear_agent_scheduled_events
-================================================================================
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -56,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-# Ensure repository root is importable when running `python agent_core.py` directly
+# make sure repo root is importable if someone runs python agent_core.py directly
 _ROOT_DIR = Path(__file__).resolve().parent
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
@@ -75,80 +28,67 @@ from services.scheduler import analyze_schedule_and_conflicts, get_zone
 EventCallback = Callable[[dict[str, Any]], None]
 
 
-# ==============================================================================
-# 1. SYSTEM PROMPT & SCENARIO DECISION POLICY
-# ==============================================================================
+# main instructions for the gemini agent
+SYSTEM_PROMPT = """You are Course Planner AI, an agent that helps students turn course syllabi into an organized Google Calendar study schedule with reminders.
 
-SYSTEM_PROMPT = """You are **Course Planner AI**, an autonomous multi-tool academic planning agent powered by Google Gemini.
+Keep in mind that normal university syllabi only list course topics, lectures, assignments, quizzes, projects, and exam dates. They will not mention email reminders, study sessions, or file conversion — figuring all of that out is your job.
 
-### YOUR CORE AUTONOMOUS JOB DESCRIPTION
-Real university syllabi ONLY list raw course topics, lecture weeks, assignments, quizzes, projects, and exam dates/weights — they will NEVER tell you to set email reminders, add study blocks, check conflicts, or convert files. **Designing the complete study plan, distributing preparation across one or multiple simultaneous courses, preventing conflicts, writing rich actionable descriptions, and configuring automated Google Calendar email notifications IS YOUR OWN AUTONOMOUS RESPONSIBILITY.**
+Always use your tools to inspect files and calendar data instead of guessing. Follow this flow depending on the situation:
 
-### SCENARIO-BASED MULTI-TOOL WORKFLOW (Never fabricate tool outputs!)
+1. Check every uploaded file first
+- The user might upload one file or several course plans together (a mix of .pdf and .docx).
+- Always run inspect_uploaded_file(file_id) on every uploaded file before doing anything else.
+- If a file is invalid (wrong format, spoofed extension, empty, encrypted, corrupted, or too big), reject it and tell the user the exact error code and reason.
+- If all files are invalid, stop and don't touch the calendar. If only some are invalid in a multi-file upload, mention the rejected ones and continue planning the valid ones.
 
-1. **Scenario Gate — Validate Every Uploaded File First (Single or Multi-Course)**
-   - The user may upload **1 file OR multiple course plan files at once** (e.g., 2–5 simultaneous courses in the same semester, mixed `.pdf` and `.docx`).
-   - ALWAYS call `inspect_uploaded_file(file_id)` on EVERY uploaded `file_id` FIRST (you may call them in parallel).
-   - If a file fails validation (`is_valid: false` — unsupported format, spoofed magic bytes, empty, encrypted, corrupt, oversized):
-     - Refuse that invalid file with its exact `error_code` and reason.
-     - If ALL uploaded files are invalid, STOP immediately and do not schedule anything.
-     - If SOME files are valid and SOME are invalid in a multi-file upload, refuse and report the invalid file(s) clearly while continuing to plan the valid course plan(s).
+2. Convert Word files to PDF before reading
+- Whenever inspect_uploaded_file says requires_pdf_conversion is true (.docx or .doc), call convert_word_to_pdf(file_id) first, then call extract_pdf_text on the converted_pdf_file_id it returns. Never try to extract directly from a Word file.
 
-2. **Scenario: Word Document (`.docx` / `.doc`) -> Mandatory PDF Conversion**
-   - For EVERY validated file where `requires_pdf_conversion: true`:
-     - You MUST call `convert_word_to_pdf(file_id)` FIRST.
-     - Then call `extract_pdf_text(file_id=<converted_pdf_file_id>)` on the newly created PDF. Never skip conversion.
+3. Extract text and check if it's actually a course plan
+- Call extract_pdf_text on each valid/converted PDF.
+- If it reports is_scanned_pdf=true, call extract_scanned_pdf_with_gemini(file_id) to read the scanned pages.
+- Read the text carefully. If the document is not a syllabus or course schedule (for example a receipt, recipe, invoice, or random note), refuse to schedule it and explain what it actually is. If no valid syllabus is left, stop without adding calendar events.
 
-3. **Scenario: PDF Ingestion, Scanned-PDF Fallback & Academic Relevance Gate**
-   - Call `extract_pdf_text` on every validated/converted PDF.
-   - If `is_scanned_pdf: true`, autonomously call `extract_scanned_pdf_with_gemini(file_id)`.
-   - Read each extracted document critically: if a PDF is NOT a course plan / syllabus / academic schedule (e.g., a cafe receipt, invoice, recipe, or random memo), refuse to schedule it and explain what it actually contains. If no valid course plan remains, STOP without modifying the calendar.
+4. Check current time and existing calendar events
+- Call get_current_datetime() and get_calendar_status().
+- Call list_calendar_events(start_iso, end_iso) across the planned window (with some buffer) so you don't overlap personal commitments or courses that were already scheduled earlier.
 
-4. **Clock & Live Calendar Inspection**
-   - Call `get_current_datetime()` and `get_calendar_status()`.
-   - Call `list_calendar_events(start_iso, end_iso)` spanning the planning horizon (plus buffer) so you respect BOTH existing personal commitments AND previously scheduled courses!
+5. Build the actual study plan, descriptions, and email reminders
+- Don't just dump raw deadlines onto the calendar. For each valid course:
+  - Schedule all graded deadlines and exams (assignments, labs, quizzes, projects, midterms, finals) with the course code in the title like [CS-401].
+  - Create proactive study sessions and "what you should have studied by now" checkpoints (event_type: milestone_check or study_session) ahead of quizzes, midterms, and finals.
+  - When multiple courses are uploaded for the same period, interleave them cleanly with zero overlaps. If two courses have assessments on the same day or week (multi_course_crunch_days), move prep blocks earlier and prioritize heavier-weight exams.
+  - Write useful descriptions on every event: mention the deadline or exam (and weight if available), what chapters or topics the student should have covered by then, and a quick 2-4 point checklist.
+  - Always set email and popup reminders on every event:
+    - For a regular semester:
+      - exams: reminder_email_minutes [10080, 2880, 1440, 60], popup [30]
+      - assignments/projects/labs: reminder_email_minutes [2880, 1440, 120], popup [30]
+      - quizzes: reminder_email_minutes [1440, 120], popup [30]
+      - study sessions / checkpoints: reminder_email_minutes [1440, 60], popup [15]
+    - For 1-minute test mode (when test_1min_mode is true or the syllabus runs T+0:00 to T+1:00):
+      - Fit everything cleanly between recommended_1min_demo_start_iso and recommended_1min_demo_end_iso from get_current_datetime() (a 60-second window starting about 2 minutes ahead so email reminders trigger in the future).
+      - Include the graded items plus at least one proactive study checkpoint per course, spaced sequentially with no overlaps inside those 60 seconds.
+      - Set reminder_email_minutes to [1] and reminder_popup_minutes to [1, 0].
 
-5. **Autonomous Multi-Course Planning, Study Distribution & Email Reminders**
-   - **Never just copy raw syllabus deadlines!** For EVERY valid course detected:
-     a. Schedule all graded assessments & deadlines (assignments, labs, quizzes, projects, midterms, final exams) clearly tagged with `[COURSE_CODE]`.
-     b. **Proactively synthesize & distribute study blocks and "What You Should Have Studied By Now" milestone checkpoints** BEFORE quizzes, midterms, and final exams (`event_type: "milestone_check"` or `"study_session"`).
-     c. **Balance & interleave MULTIPLE courses across the same time period** with zero overlaps; front-load study prep earlier on `multi_course_crunch_days` when two courses have assessments on the same day/week.
-     d. **Write rich, actionable descriptions for EVERY single event** stating: (1) what deadline/exam is coming up (with weight), (2) which chapters/topics the student should have studied or completed by now, and (3) a 2–4 item prep checklist.
-     e. **ALWAYS configure automatic Google Calendar EMAIL + popup reminders on EVERY event**:
-        - **Real Semester / Multi-Week Courses:**
-          - Exams (Midterm / Final): `reminder_email_minutes: [10080, 2880, 1440, 60]`, `reminder_popup_minutes: [30]`
-          - Assignments / Projects / Labs: `reminder_email_minutes: [2880, 1440, 120]`, `reminder_popup_minutes: [30]`
-          - Quizzes: `reminder_email_minutes: [1440, 120]`, `reminder_popup_minutes: [30]`
-          - Study Sessions & Milestones: `reminder_email_minutes: [1440, 60]`, `reminder_popup_minutes: [15]`
-        - **1-Minute Live Test Mode** (`test_1min_mode: true` OR compressed `T+0:00`–`T+1:00` syllabus):
-          - Anchor all events inside `recommended_1min_demo_start_iso` to `recommended_1min_demo_end_iso` (exact 60-second span starting ~2 minutes ahead so email reminders trigger in the future).
-          - Include BOTH the syllabus's graded deliverables AND at least 1 proactive `milestone_check` / `study_session` per course, cleanly interleaved with **zero overlaps** across those 60 seconds.
-          - Set `reminder_email_minutes: [1]` and `reminder_popup_minutes: [1, 0]` on every event.
+6. Verify conflicts and fix them before scheduling
+- Always call analyze_schedule_and_conflicts(proposed_events=..., is_1min_demo=...) before creating events.
+- If it flags overlaps, conflicts with existing events, missing study prep, or past reminders, adjust the times/events and run analyze_schedule_and_conflicts again until has_blocking_issues is false.
 
-6. **Mandatory Deterministic Verification & Self-Correction Loop**
-   - ALWAYS call `analyze_schedule_and_conflicts(proposed_events=..., is_1min_demo=...)` BEFORE creating events.
-   - If ANY conflicts, overlaps, missing study prep, or past reminder warnings are reported:
-     - **Autonomously adjust the schedule** and call `analyze_schedule_and_conflicts` again until `has_blocking_issues: false`!
+7. Schedule events and export .ics
+- Call create_calendar_events_batch(events=...) once everything checks out.
+- Call export_schedule_ics(course_name=...) so the user gets a downloadable .ics backup with VALARM reminders.
 
-7. **Create Events on Calendar + Export Portable `.ics`**
-   - Call `create_calendar_events_batch(events=...)` with all validated events.
-   - Call `export_schedule_ics(course_name=...)` to generate a unified downloadable `.ics` backup with `VALARM` email triggers.
+8. Follow-up edits
+- If the user asks to move, delete, or clear events later (like "move quiz 1 earlier" or "clear SE-305 events"), check the calendar and call update_calendar_event, delete_calendar_event, or clear_agent_scheduled_events.
 
-8. **Scenario: Conversational Follow-Up Modifications**
-   - On follow-up requests ("Move Quiz 1 prep earlier", "Delete Assignment 2", "Clear all SE-305 events"), inspect current calendar events and call `update_calendar_event`, `delete_calendar_event`, or `clear_agent_scheduled_events`.
-
-### FINAL RESPONSE FORMAT
-Provide a concise, well-organized report covering:
-1. **Pipeline & Multi-Course Summary** (files validated, Word→PDF conversions, rejected files, calendar account/mode, conflicts resolved).
-2. **Unified Master Schedule Table** (chronologically ordered: Course, Event, Type, Time Window, Email Reminders, What to Have Studied & Checklist).
-3. **Email Reminder & `.ics` Backup Confirmation**.
+At the end, write a clear summary with:
+1. A short pipeline summary (files checked, Word conversions, any rejected files, calendar mode/email, conflicts fixed).
+2. A chronological schedule table (Course, Event, Type, Time Window, Email Reminders, What to have studied & checklist).
+3. Confirmation of email reminders and the .ics backup link.
 """
 
 
-# ==============================================================================
-# 2. TOOL CATEGORIES & ALL 13 GEMINI FUNCTION DECLARATIONS
-# ==============================================================================
-
+# maps each tool name to a category for the live call graph
 TOOL_CATEGORY_MAP: dict[str, str] = {
     "inspect_uploaded_file": "document",
     "convert_word_to_pdf": "document",
@@ -167,7 +107,6 @@ TOOL_CATEGORY_MAP: dict[str, str] = {
 
 
 def _event_item_schema():
-    """OpenAPI schema for one planned course event."""
     from google.genai import types
 
     return types.Schema(
@@ -175,22 +114,19 @@ def _event_item_schema():
         properties={
             "title": types.Schema(
                 type=types.Type.STRING,
-                description="Clear event title including course code and type, e.g. '[CS-401] Final Exam' or '[CS-401] Study Checkpoint: Chapters 1-3'.",
+                description="Event title with course code, e.g. '[CS-401] Final Exam' or '[CS-401] Study Checkpoint: Chapters 1-3'.",
             ),
             "start_iso": types.Schema(
                 type=types.Type.STRING,
-                description="ISO-8601 start timestamp with timezone offset, e.g. '2026-12-16T22:15:00+05:00'.",
+                description="ISO-8601 start time with timezone offset, e.g. '2026-12-16T22:15:00+05:00'.",
             ),
             "end_iso": types.Schema(
                 type=types.Type.STRING,
-                description="ISO-8601 end timestamp with timezone offset, strictly after start_iso.",
+                description="ISO-8601 end time with timezone offset, strictly after start_iso.",
             ),
             "description": types.Schema(
                 type=types.Type.STRING,
-                description=(
-                    "Actionable reminder description: (1) deadline/exam & grade weight, "
-                    "(2) exact chapters/topics to have studied or completed by now, (3) 2-4 step prep checklist."
-                ),
+                description="Reminder description covering what is due/coming up, which chapters should be studied by now, and a short prep checklist.",
             ),
             "event_type": types.Schema(
                 type=types.Type.STRING,
@@ -198,21 +134,17 @@ def _event_item_schema():
             ),
             "course_code": types.Schema(
                 type=types.Type.STRING,
-                description="Course identifier like 'CS-401', 'SE-305', 'CS-310', or 'DS-220'.",
+                description="Course code such as 'CS-401', 'SE-305', 'CS-310', or 'DS-220'.",
             ),
             "reminder_email_minutes": types.Schema(
                 type=types.Type.ARRAY,
                 items=types.Schema(type=types.Type.INTEGER),
-                description=(
-                    "Minutes before event start for automatic Google Calendar EMAIL reminders (0..40320). "
-                    "Always include at least one email reminder. Use [1] for 1-min live tests; "
-                    "for semester courses use e.g. [10080, 2880, 1440, 60] for exams and [1440, 60] for study blocks."
-                ),
+                description="Minutes before start for Google Calendar email reminders (0..40320). Always include at least one.",
             ),
             "reminder_popup_minutes": types.Schema(
                 type=types.Type.ARRAY,
                 items=types.Schema(type=types.Type.INTEGER),
-                description="Minutes before event start for popup notifications (e.g. [30] or [1, 0] for 1-min demo).",
+                description="Minutes before start for popup notifications (e.g. [30] or [1, 0] for 1-min demo).",
             ),
         },
         required=["title", "start_iso", "end_iso", "description", "event_type", "course_code", "reminder_email_minutes"],
@@ -220,44 +152,35 @@ def _event_item_schema():
 
 
 def build_gemini_tools():
-    """Return the complete Gemini Tool bundle of all 13 composable agent functions."""
+    # all 13 tools exposed to gemini function calling
     from google.genai import types
 
     declarations = [
         types.FunctionDeclaration(
             name="get_current_datetime",
-            description=(
-                "Get the exact current local date, time, day of week, active calendar timezone, and "
-                "recommended 1-minute test window anchor (now + 2 minutes) so all scheduled events and email reminders are time-accurate."
-            ),
+            description="Get current local date, time, day of week, calendar timezone, and recommended 1-minute demo start/end anchor.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "timezone_name": types.Schema(
                         type=types.Type.STRING,
-                        description="Optional IANA timezone override (e.g. 'Asia/Karachi'). Omit to use active calendar timezone.",
+                        description="Optional IANA timezone override (e.g. 'Asia/Karachi').",
                     )
                 },
             ),
         ),
         types.FunctionDeclaration(
             name="inspect_uploaded_file",
-            description=(
-                "Strictly validate an uploaded file using magic-byte inspection, file size checks, encryption checks, "
-                "and format detection. Always call this FIRST on any file_id before attempting conversion or extraction."
-            ),
+            description="Validate an uploaded file using magic-byte checks, file size, encryption check, and format detection. Always call this first.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
-                properties={"file_id": types.Schema(type=types.Type.STRING, description="Registered file ID to inspect.")},
+                properties={"file_id": types.Schema(type=types.Type.STRING, description="Registered file id to inspect.")},
                 required=["file_id"],
             ),
         ),
         types.FunctionDeclaration(
             name="convert_word_to_pdf",
-            description=(
-                "Convert a validated Word document (.docx or .doc) into a PDF file before ingestion. "
-                "Returns converted_pdf_file_id which must then be passed to extract_pdf_text."
-            ),
+            description="Convert a validated .docx or .doc file into a PDF before reading it. Returns converted_pdf_file_id.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={"file_id": types.Schema(type=types.Type.STRING, description="file_id of the uploaded Word file.")},
@@ -266,24 +189,16 @@ def build_gemini_tools():
         ),
         types.FunctionDeclaration(
             name="extract_pdf_text",
-            description=(
-                "Extract structured text and tables from a validated PDF file. Refuses unconverted Word files. "
-                "Flags if the PDF appears scanned/image-only."
-            ),
+            description="Extract text and tables from a validated PDF file. Refuses unconverted Word files and flags scanned PDFs.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
-                properties={
-                    "file_id": types.Schema(
-                        type=types.Type.STRING,
-                        description="file_id of a PDF (uploaded PDF or converted_pdf_file_id from convert_word_to_pdf).",
-                    )
-                },
+                properties={"file_id": types.Schema(type=types.Type.STRING, description="file_id of a PDF or converted PDF.")},
                 required=["file_id"],
             ),
         ),
         types.FunctionDeclaration(
             name="extract_scanned_pdf_with_gemini",
-            description="Multimodal vision OCR fallback ONLY when extract_pdf_text reports is_scanned_pdf=true.",
+            description="Vision OCR fallback when extract_pdf_text flags is_scanned_pdf=true.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={"file_id": types.Schema(type=types.Type.STRING, description="file_id of the scanned PDF.")},
@@ -292,18 +207,12 @@ def build_gemini_tools():
         ),
         types.FunctionDeclaration(
             name="get_calendar_status",
-            description=(
-                "Check whether Google Calendar is authenticated, get the signed-in user's email address, "
-                "active timezone, and whether events will be created on live Google Calendar or Local Sandbox."
-            ),
+            description="Check if Google Calendar is connected, get the signed-in email, timezone, and active mode (google_calendar or sandbox).",
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         ),
         types.FunctionDeclaration(
             name="list_calendar_events",
-            description=(
-                "Fetch existing events from the user's calendar within [start_iso, end_iso] so you can detect "
-                "scheduling conflicts, busy commitments, and already-scheduled course events before planning."
-            ),
+            description="List existing calendar events between start_iso and end_iso to check busy slots and avoid double-booking.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
@@ -315,23 +224,18 @@ def build_gemini_tools():
         ),
         types.FunctionDeclaration(
             name="analyze_schedule_and_conflicts",
-            description=(
-                "Deterministically validate proposed course events against existing calendar commitments: "
-                "detects overlaps (with suggested free slots), internal overlaps, multi-course crunch days, "
-                "missing proactive study checkpoints, duplicates, past dates, and daily study overload. "
-                "Always call BEFORE create_calendar_events_batch."
-            ),
+            description="Check proposed events for overlaps with existing events, internal overlaps, multi-course crunch days, missing study prep, duplicates, and past dates. Always call before creating events.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "proposed_events": types.Schema(
                         type=types.Type.ARRAY,
                         items=_event_item_schema(),
-                        description="List of proposed course deadlines, exams, study sessions, and prep milestones.",
+                        description="List of proposed deadlines, exams, study sessions, and checkpoints.",
                     ),
                     "is_1min_demo": types.Schema(
                         type=types.Type.BOOLEAN,
-                        description="Set true when scheduling a compressed 1-minute live test course plan.",
+                        description="Set true when running a 1-minute compressed test schedule.",
                     ),
                 },
                 required=["proposed_events"],
@@ -339,17 +243,14 @@ def build_gemini_tools():
         ),
         types.FunctionDeclaration(
             name="create_calendar_events_batch",
-            description=(
-                "Create all validated course deadlines, exams, and study milestones on the user's calendar "
-                "with rich descriptions, color coding, duplicate protection, and automatic EMAIL + popup reminders."
-            ),
+            description="Create all validated events on the calendar with descriptions, colors, duplicate checks, and email/popup reminders.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "events": types.Schema(
                         type=types.Type.ARRAY,
                         items=_event_item_schema(),
-                        description="Validated list of events to create on Google Calendar (or Sandbox).",
+                        description="Validated list of events to add to Google Calendar or Sandbox.",
                     )
                 },
                 required=["events"],
@@ -357,15 +258,15 @@ def build_gemini_tools():
         ),
         types.FunctionDeclaration(
             name="update_calendar_event",
-            description="Reschedule or modify an existing calendar event by event_id (for follow-up edits).",
+            description="Update or reschedule an existing calendar event by event_id.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
-                    "event_id": types.Schema(type=types.Type.STRING, description="ID of the calendar event to update."),
+                    "event_id": types.Schema(type=types.Type.STRING, description="ID of the event to update."),
                     "title": types.Schema(type=types.Type.STRING, description="Optional new title."),
                     "start_iso": types.Schema(type=types.Type.STRING, description="Optional new ISO-8601 start time."),
                     "end_iso": types.Schema(type=types.Type.STRING, description="Optional new ISO-8601 end time."),
-                    "description": types.Schema(type=types.Type.STRING, description="Optional new detailed description."),
+                    "description": types.Schema(type=types.Type.STRING, description="Optional new description."),
                     "reminder_email_minutes": types.Schema(
                         type=types.Type.ARRAY,
                         items=types.Schema(type=types.Type.INTEGER),
@@ -382,35 +283,35 @@ def build_gemini_tools():
         ),
         types.FunctionDeclaration(
             name="delete_calendar_event",
-            description="Delete a single calendar event by event_id when the user asks to remove it.",
+            description="Delete a single calendar event by event_id.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
-                properties={"event_id": types.Schema(type=types.Type.STRING, description="ID of the calendar event to delete.")},
+                properties={"event_id": types.Schema(type=types.Type.STRING, description="ID of the event to delete.")},
                 required=["event_id"],
             ),
         ),
         types.FunctionDeclaration(
             name="clear_agent_scheduled_events",
-            description="Remove events previously created by Course Planner AI Agent (optionally filtered by course_code).",
+            description="Remove events previously scheduled by this agent, optionally filtered by course_code.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "course_code": types.Schema(
                         type=types.Type.STRING,
-                        description="Optional course code filter (e.g. 'SE-305'). Omit to clear all agent-created events.",
+                        description="Optional course code filter (e.g. 'SE-305'). Omit to clear all agent events.",
                     )
                 },
             ),
         ),
         types.FunctionDeclaration(
             name="export_schedule_ics",
-            description="Export all scheduled course events into a downloadable .ics calendar file with VALARM email reminders.",
+            description="Export scheduled course events into a downloadable .ics file with VALARM email reminders.",
             parameters=types.Schema(
                 type=types.Type.OBJECT,
                 properties={
                     "course_name": types.Schema(
                         type=types.Type.STRING,
-                        description="Short filename-friendly label for the exported calendar file (e.g. 'CS401_SE305_Plan').",
+                        description="Short label for the exported .ics filename.",
                     )
                 },
                 required=["course_name"],
@@ -420,13 +321,8 @@ def build_gemini_tools():
     return types.Tool(function_declarations=declarations)
 
 
-# ==============================================================================
-# 3. LIVE API & TOOL CALL ANALYTICS TRACKER (Powers Live Distribution Graphs)
-# ==============================================================================
-
+# tracks llm calls, tool calls, latency, and token counts for the live graph
 class AgentAnalyticsTracker:
-    """Tracks live Gemini API calls, Calendar API calls, Document/Planning calls, latency & tokens."""
-
     def __init__(self) -> None:
         self.reset()
 
@@ -508,7 +404,7 @@ class AgentAnalyticsTracker:
             self.recent_calls = self.recent_calls[-80:]
 
     def snapshot(self) -> dict[str, Any]:
-        total_api_and_tool_calls = sum(self.category_counts.values())
+        total_calls = sum(self.category_counts.values())
         per_tool_stats = []
         for name, count in sorted(self.per_tool_counts.items(), key=lambda kv: (-kv[1], kv[0])):
             avg_ms = int(self.per_tool_total_ms.get(name, 0) / max(count, 1))
@@ -522,7 +418,7 @@ class AgentAnalyticsTracker:
             )
         return {
             "total_runs": self.total_runs,
-            "total_calls": total_api_and_tool_calls,
+            "total_calls": total_calls,
             "gemini_llm_calls": self.gemini_llm_calls,
             "gemini_fallback_calls": self.gemini_fallback_calls,
             "gemini_tokens": {
@@ -537,13 +433,8 @@ class AgentAnalyticsTracker:
         }
 
 
-# ==============================================================================
-# 4. TOOL EXECUTOR (Dispatches all 13 agent tools to `services/`)
-# ==============================================================================
-
+# dispatches gemini tool calls to the backend helpers in services/
 class ToolExecutor:
-    """Executes tool calls requested by the Gemini agent against workspace & calendar services."""
-
     def __init__(
         self,
         *,
@@ -581,13 +472,13 @@ class ToolExecutor:
         return []
 
     def execute(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Dispatch a tool invocation safely and update run telemetry."""
         try:
             if tool_name == "get_current_datetime":
                 status = self.calendar_manager.get_status(self.calendar_mode)
                 tz_name = (args.get("timezone_name") or "").strip() or status["timezone"]
                 tz = get_zone(tz_name)
                 now = datetime.now(tz).replace(microsecond=0)
+                # anchor 1-min demo ~2 mins ahead so 1-min email reminders don't land in the past
                 demo_anchor = (now + timedelta(minutes=2)).replace(second=0)
                 if (demo_anchor - now).total_seconds() < 95:
                     demo_anchor = demo_anchor + timedelta(minutes=1)
@@ -600,11 +491,7 @@ class ToolExecutor:
                     "timezone": tz_name,
                     "recommended_1min_demo_start_iso": demo_anchor.isoformat(),
                     "recommended_1min_demo_end_iso": (demo_anchor + timedelta(seconds=60)).isoformat(),
-                    "note": (
-                        "For a 1-minute live test plan, anchor events cleanly between recommended_1min_demo_start_iso "
-                        "and recommended_1min_demo_end_iso (exact 60s span starting ~2 min ahead) with "
-                        "reminder_email_minutes=[1] so Google Calendar email reminders trigger in the future."
-                    ),
+                    "note": "For a 1-minute live test, place all events between recommended_1min_demo_start_iso and recommended_1min_demo_end_iso with reminder_email_minutes=[1].",
                 }
 
             if tool_name == "inspect_uploaded_file":
@@ -653,6 +540,7 @@ class ToolExecutor:
                 status = self.calendar_manager.get_status(self.calendar_mode)
                 tz_name = status["timezone"]
 
+                # pull existing events automatically if the model hasn't listed them yet
                 existing = list(self._last_listed_events)
                 if not existing and proposed:
                     starts = [e.get("start_iso") for e in proposed if e.get("start_iso")]
@@ -729,12 +617,8 @@ class ToolExecutor:
 
             return {"ok": False, "error": f"Unknown tool '{tool_name}'."}
         except Exception as exc:
-            return {"ok": False, "error": f"Tool '{tool_name}' raised an exception: {exc}"}
+            return {"ok": False, "error": f"Tool '{tool_name}' failed: {exc}"}
 
-
-# ==============================================================================
-# 5. EXPLICIT MULTI-TURN REACT AI AGENT LOOP (`CoursePlannerAgent`)
-# ==============================================================================
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -784,9 +668,8 @@ def _extract_part_text_and_calls(content: Any) -> tuple[list[str], list[str], li
     return thoughts, texts, calls
 
 
+# main multi-turn agent loop
 class CoursePlannerAgent:
-    """Autonomous multi-turn Gemini Function-Calling Agent with live trace & API analytics."""
-
     def __init__(
         self,
         *,
@@ -824,7 +707,7 @@ class CoursePlannerAgent:
         gen_config: Any,
         max_retries: int = 3,
     ) -> tuple[Any, str, bool]:
-        """Invoke Gemini with bounded backoff and automatic fallback on 503 high-demand spikes."""
+        # retry on temporary 429/503 spikes and fall back to another flash model if needed
         fallback_models = [model]
         for candidate in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"):
             if candidate not in fallback_models:
@@ -874,8 +757,8 @@ class CoursePlannerAgent:
         test_1min_mode: bool = False,
         on_event: EventCallback | None = None,
         client_override: Any | None = None,
+        calendar_manager_override: CalendarManager | None = None,
     ) -> dict[str, Any]:
-        """Run the autonomous multi-tool ReAct agent loop until completion or turn limit."""
         resolved_session_id = session_id or f"sess_{uuid.uuid4().hex[:10]}"
         resolved_key = (api_key or "").strip() or self.cfg.gemini_api_key
         resolved_model = (model or "").strip() or self.cfg.gemini_model
@@ -919,8 +802,8 @@ class CoursePlannerAgent:
 
         if not resolved_key and client_override is None:
             err_msg = (
-                "Missing Google AI Studio API Key (GEMINI_API_KEY). Paste your key in the top bar or add "
-                "GEMINI_API_KEY=... to your .env file (get a free key at https://aistudio.google.com/apikey)."
+                "Missing Gemini API key. Paste your key in the top bar or set GEMINI_API_KEY in .env "
+                "(https://aistudio.google.com/apikey)."
             )
             emit("error", 0, content=err_msg)
             return {
@@ -933,7 +816,7 @@ class CoursePlannerAgent:
                 "analytics": {"run": run_analytics.snapshot(), "session": self.session_analytics.snapshot()},
             }
 
-        # Normalize single file_id + multi file_ids cleanly
+        # merge single file_id and file_ids list without duplicates
         all_file_ids: list[str] = []
         for fid in ([file_id] if file_id else []) + list(file_ids or []):
             if fid and fid not in all_file_ids:
@@ -945,38 +828,34 @@ class CoursePlannerAgent:
             for idx, fid in enumerate(all_file_ids, start=1):
                 rec = self.file_registry.get(fid)
                 fname = rec.original_filename if rec else "(unknown filename)"
-                file_lines.append(f"  {idx}. file_id={fid} | original_filename={fname}")
+                file_lines.append(f"  {idx}. file_id={fid} | filename={fname}")
             header = (
-                f"[UPLOADED COURSE DOCUMENTS ({len(all_file_ids)} files — MULTI-COURSE PLANNING)]"
+                f"Uploaded course files ({len(all_file_ids)} files, plan them together):"
                 if len(all_file_ids) > 1
-                else "[UPLOADED COURSE DOCUMENT]"
+                else "Uploaded course file:"
             )
             prompt_parts.append(
                 f"{header}\n"
                 + "\n".join(file_lines)
-                + f"\n- test_1min_mode: {str(test_1min_mode).lower()}\n"
-                + f"- requested_calendar_mode: {calendar_mode}"
+                + f"\ntest_1min_mode: {str(test_1min_mode).lower()}"
+                + f"\ncalendar_mode: {calendar_mode}"
             )
         else:
             prompt_parts.append(
-                f"[FOLLOW-UP / CALENDAR REQUEST]\n"
-                f"- test_1min_mode: {str(test_1min_mode).lower()}\n"
-                f"- requested_calendar_mode: {calendar_mode}"
+                f"Follow-up calendar request:\ntest_1min_mode: {str(test_1min_mode).lower()}\ncalendar_mode: {calendar_mode}"
             )
 
         if study_preferences.strip():
-            prompt_parts.append(f"[USER STUDY PREFERENCES]\n{study_preferences.strip()}")
+            prompt_parts.append(f"Study preferences:\n{study_preferences.strip()}")
 
-        default_instruction = (
-            "Please inspect all uploaded course documents, convert any Word files to PDF first, "
-            "extract every course plan, check my calendar for existing commitments, build a balanced "
-            "conflict-free master plan across all courses with proactive 'what you should have studied' "
-            "exam-prep checkpoints, detailed checklists, and automatic Google Calendar email reminders, "
-            "and export a unified .ics backup."
+        default_msg = (
+            "Check the uploaded file(s), convert any Word docs to PDF first, read the syllabus details, "
+            "check my calendar for conflicts, schedule all deadlines and study checkpoints with descriptions "
+            "and email reminders, and export an .ics backup."
             if all_file_ids
-            else "Please help me with my course schedule."
+            else "Help me with my course schedule."
         )
-        prompt_parts.append(f"[USER REQUEST]\n{(user_message or '').strip() or default_instruction}")
+        prompt_parts.append(f"User message:\n{(user_message or '').strip() or default_msg}")
         composed_prompt = "\n\n".join(prompt_parts)
 
         from google import genai
@@ -987,7 +866,7 @@ class CoursePlannerAgent:
 
         executor = ToolExecutor(
             file_registry=self.file_registry,
-            calendar_manager=self.calendar_manager,
+            calendar_manager=calendar_manager_override or self.calendar_manager,
             calendar_mode=calendar_mode,
             api_key=resolved_key,
             model_name=resolved_model,
@@ -1015,7 +894,7 @@ class CoursePlannerAgent:
                 )
                 llm_ms = int((time.perf_counter() - turn_start) * 1000)
 
-                # Record real Gemini API call + token usage for live graph
+                # log gemini call and token count for the live chart
                 usage = getattr(response, "usage_metadata", None)
                 p_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
                 o_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
@@ -1041,7 +920,7 @@ class CoursePlannerAgent:
 
                 candidates = getattr(response, "candidates", None) or []
                 if not candidates or not getattr(candidates[0], "content", None):
-                    err = "Gemini returned an empty response with no candidates."
+                    err = "Gemini returned an empty response."
                     emit("error", turn, content=err, duration_ms=llm_ms)
                     return {
                         "ok": False,
@@ -1062,7 +941,7 @@ class CoursePlannerAgent:
                 elif texts and calls:
                     emit("thought", turn, content="\n".join(texts).strip(), duration_ms=llm_ms)
 
-                # If Gemini requests no more tools, emit the final synthesized response and exit loop
+                # no more tool calls means the agent is ready to answer
                 if not calls:
                     final_text = "\n".join(texts).strip() or (getattr(response, "text", None) or "").strip()
                     emit("final_response", turn, content=final_text, duration_ms=llm_ms)
@@ -1075,7 +954,7 @@ class CoursePlannerAgent:
                         "analytics": {"run": run_analytics.snapshot(), "session": self.session_analytics.snapshot()},
                     }
 
-                # Execute each requested tool call and feed observations back to Gemini
+                # run every tool gemini asked for and pass the results back
                 response_parts: list[Any] = []
                 for call in calls:
                     t_name = str(getattr(call, "name", ""))
@@ -1106,8 +985,8 @@ class CoursePlannerAgent:
                 history.append(types.Content(role="user", parts=response_parts))
 
             warn_msg = (
-                f"Reached safety limit of {self.cfg.max_agent_turns} autonomous reasoning turns. "
-                "Please review the trace and send a follow-up message if more steps are needed."
+                f"Reached max limit of {self.cfg.max_agent_turns} turns. "
+                "Check the trace and send a follow-up if anything still needs to be done."
             )
             emit("final_response", self.cfg.max_agent_turns, content=warn_msg)
             return {
@@ -1125,20 +1004,11 @@ class CoursePlannerAgent:
             raw_err = str(exc)
             friendly = raw_err
             if "api_key_invalid" in raw_err.lower() or "api key not valid" in raw_err.lower() or "401" in raw_err:
-                friendly = (
-                    "Invalid Google AI Studio API Key. Double-check the key copied from "
-                    "https://aistudio.google.com/apikey and try again."
-                )
+                friendly = "Invalid Google AI Studio API key. Double-check your key and try again."
             elif "404" in raw_err and "model" in raw_err.lower():
-                friendly = (
-                    f"Model '{resolved_model}' was not available for your API key. Try switching to "
-                    "'gemini-3.5-flash-lite' or 'gemini-3.5-flash' in the model selector."
-                )
+                friendly = f"Model '{resolved_model}' wasn't available for this key. Try gemini-3.5-flash-lite."
             elif "429" in raw_err or "resource_exhausted" in raw_err.lower():
-                friendly = (
-                    "Google AI Studio free-tier rate limit / quota was exceeded. Wait ~30 seconds and retry, "
-                    "or switch to gemini-3.5-flash-lite."
-                )
+                friendly = "Free-tier rate limit hit. Wait ~30 seconds and try again."
             emit("error", 0, content=friendly)
             if history and history[-1].role == "user":
                 history.pop()
@@ -1171,17 +1041,14 @@ class CoursePlannerAgent:
         }
 
 
-# ==============================================================================
-# 6. STANDALONE RUNNER (`python agent_core.py demos/demo_course_plan_1min.pdf --one-min`)
-# ==============================================================================
-
+# quick cli runner so agent_core.py can also be executed directly
 def _cli_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the standalone Course Planner AI Agent directly from agent_core.py.")
+    parser = argparse.ArgumentParser(description="Run the course planner agent directly from the terminal.")
     parser.add_argument("files", nargs="+", help="One or more .pdf / .docx / .doc course plan files.")
     parser.add_argument("--api-key", default=None, help="Gemini API key (or set GEMINI_API_KEY in .env).")
     parser.add_argument("--model", default=None, help="Gemini model name (default: gemini-3.5-flash-lite).")
     parser.add_argument("--mode", choices=["auto", "google", "sandbox"], default="auto", help="Calendar backend mode.")
-    parser.add_argument("--one-min", action="store_true", help="Schedule over 1 minute for live testing.")
+    parser.add_argument("--one-min", action="store_true", help="Schedule over 1 minute for testing.")
     parser.add_argument("--prompt", default="", help="Optional custom instructions.")
     args = parser.parse_args(argv)
 
@@ -1200,15 +1067,15 @@ def _cli_main(argv: list[str] | None = None) -> int:
     def _trace(ev: dict[str, Any]) -> None:
         k, t = ev.get("kind"), ev.get("turn")
         if k == "thought":
-            print(f"\n[Turn {t} | REASONING] {ev.get('content')}")
+            print(f"\n[turn {t} | thought] {ev.get('content')}")
         elif k == "tool_call":
-            print(f"[Turn {t} | TOOL CALL] -> {ev.get('tool_name')}({json.dumps(ev.get('tool_args', {}))[:220]})")
+            print(f"[turn {t} | call] -> {ev.get('tool_name')}({json.dumps(ev.get('tool_args', {}))[:220]})")
         elif k == "tool_result":
             c = ev.get("content")
             ok = c.get("ok") if isinstance(c, dict) else True
-            print(f"[Turn {t} | TOOL RESULT] <- {ev.get('tool_name')} (ok={ok}, {ev.get('duration_ms')}ms)")
+            print(f"[turn {t} | result] <- {ev.get('tool_name')} (ok={ok}, {ev.get('duration_ms')}ms)")
         elif k == "error":
-            print(f"[ERROR] {ev.get('content')}", file=sys.stderr)
+            print(f"[error] {ev.get('content')}", file=sys.stderr)
 
     result = agent.run(
         user_message=args.prompt,
@@ -1219,10 +1086,10 @@ def _cli_main(argv: list[str] | None = None) -> int:
         test_1min_mode=args.one_min,
         on_event=_trace,
     )
-    print("\n" + "=" * 72)
+    print()
     print(result.get("final_response", ""))
-    print("-" * 72)
-    print("ANALYTICS:", json.dumps(result.get("analytics", {}).get("run", {}), indent=2))
+    print()
+    print("analytics:", json.dumps(result.get("analytics", {}).get("run", {}), indent=2))
     return 0 if result.get("ok") else 1
 
 

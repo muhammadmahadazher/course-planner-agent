@@ -1,0 +1,30 @@
+# Render.com Free Tier Blueprint — hosts BOTH:
+#   1. Live Course Planner AI Web UI (multi-user cookie-isolated Google Calendar sessions)
+#   2. Secure Localhost-Only OAuth Relay so local `run.bat` users get 1-click Google Sign-In
+#
+# Deploy at https://dashboard.render.com -> New -> Blueprint -> select this GitHub repo.
+# Then set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Render's Environment dashboard!
+
+services:
+  - type: web
+    name: course-planner-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn gui.server:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: PYTHONDONTWRITEBYTECODE
+        value: "1"
+      - key: MULTI_USER_SESSIONS
+        value: "true"
+      - key: GEMINI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

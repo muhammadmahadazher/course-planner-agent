@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import time
+import urllib.parse
+import urllib.request
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -13,10 +17,10 @@ from zoneinfo import ZoneInfo
 from services.config import AppConfig, config as default_config, get_system_timezone_name
 from services.scheduler import compute_event_fingerprint, get_zone, parse_iso_datetime
 
-# Full calendar scope gives primary calendar metadata (email + timezone) + event CRUD
+# full calendar scope gives primary calendar metadata (email + timezone) + event crud
 GOOGLE_SCOPES = ["https://www.googleapis.com/auth/calendar"]
 
-# Google Calendar official colorId palette for visual clarity
+# google calendar official colorid palette for visual clarity
 EVENT_TYPE_COLORS: dict[str, str] = {
     "exam": "11",            # Tomato (Red)
     "deadline": "6",         # Tangerine (Orange)
@@ -45,7 +49,7 @@ def _build_reminder_overrides(
             seen.add(key)
             overrides.append({"method": "email", "minutes": val})
 
-    # Always guarantee at least one email reminder
+    # always guarantee at least one email reminder
     if not any(o["method"] == "email" for o in overrides):
         overrides.append({"method": "email", "minutes": 60})
 
@@ -56,7 +60,7 @@ def _build_reminder_overrides(
             seen.add(key)
             overrides.append({"method": "popup", "minutes": val})
 
-    # Google Calendar API v3 enforces a maximum of 5 overrides per event
+    # google calendar api v3 enforces a maximum of 5 overrides per event
     return overrides[:5]
 
 
@@ -84,24 +88,60 @@ def _normalize_google_event(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-class CalendarManager:
-    """Unified interface for Real Google Calendar (OAuth2) and Local Calendar Sandbox."""
+def validate_local_relay_callback(callback_url: str) -> tuple[bool, str]:
+    """Strictly allow OAuth relay callbacks ONLY to loopback localhost / 127.0.0.1."""
+    if not callback_url or not isinstance(callback_url, str):
+        return False, "Missing local_callback URL."
+    try:
+        parsed = urllib.parse.urlparse(callback_url.strip())
+    except Exception:
+        return False, "Malformed local_callback URL."
+    if parsed.scheme != "http":
+        return False, "Relay callback must use http:// on localhost."
+    if parsed.hostname not in {"127.0.0.1", "localhost"}:
+        return False, "Relay callback host must strictly be 127.0.0.1 or localhost."
+    if parsed.path != "/auth/google/relay-callback":
+        return False, "Relay callback path must be /auth/google/relay-callback."
+    if parsed.query or parsed.fragment:
+        return False, "Relay callback must not include query parameters or fragments."
+    return True, ""
 
-    def __init__(self, app_config: AppConfig | None = None) -> None:
+
+class CalendarManager:
+    """Unified interface for Real Google Calendar (OAuth2 + Secure Relay) and Local Calendar Sandbox."""
+
+    def __init__(self, app_config: AppConfig | None = None, user_key: str | None = None) -> None:
         self.cfg = app_config or default_config
+        self.user_key = user_key
         self.cfg.ensure_directories()
-        # In-memory OAuth flows keyed by state so PKCE code_verifier survives redirect
+        # in-memory oauth flows keyed by state so pkce code_verifier survives redirect
         self._pending_oauth_flows: dict[str, Any] = {}
+        # relay server state (hosted render server) & client csrf nonces (local run.bat)
+        self._pending_relay_flows: dict[str, dict[str, Any]] = {}
+        self._relay_exchange_codes: dict[str, dict[str, Any]] = {}
+        self._pending_client_nonces: dict[str, float] = {}
         self._ensure_sandbox_initialized()
 
-    # ------------------------------------------------------------------
-    # Google OAuth2 lifecycle
-    # ------------------------------------------------------------------
+    @property
+    def _token_file(self) -> Path:
+        return self.cfg.session_token_file(self.user_key)
 
-    def has_google_credentials_file(self) -> bool:
+    @property
+    def _sandbox_file(self) -> Path:
+        return self.cfg.session_sandbox_file(self.user_key)
+
+    # google oauth2 lifecycle (direct and hosted relay)
+
+    def has_local_google_oauth(self) -> bool:
         has_file = self.cfg.credentials_file.exists() and self.cfg.credentials_file.is_file()
         has_env = bool(self.cfg.google_client_id and self.cfg.google_client_secret)
         return has_file or has_env
+
+    def has_oauth_relay(self) -> bool:
+        return bool(self.cfg.oauth_relay_url)
+
+    def has_google_credentials_file(self) -> bool:
+        return self.has_local_google_oauth() or self.has_oauth_relay()
 
     def _build_client_config_from_env(self, redirect_uri: str) -> dict[str, Any]:
         return {
@@ -135,12 +175,78 @@ class CalendarManager:
         client_type = "installed" if "installed" in data else "web"
         return {"ok": True, "client_type": client_type, "path": str(self.cfg.credentials_file)}
 
+    def _refresh_relay_token_file(self, token_path: Path, data: dict[str, Any]) -> dict[str, Any] | None:
+        """Refresh an expired relay-issued access token via the hosted OAuth relay (no local client_secret needed)."""
+        relay_url = (data.get("relay_url") or self.cfg.oauth_relay_url or "").strip().rstrip("/")
+        refresh_token = data.get("refresh_token")
+        if not relay_url or not refresh_token:
+            return None
+        try:
+            body = json.dumps({"refresh_token": refresh_token}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{relay_url}/oauth/relay/refresh",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                if resp.status != 200:
+                    return None
+                refreshed = json.loads(resp.read().decode("utf-8"))
+            if not refreshed.get("ok") or not refreshed.get("token"):
+                return None
+            data["token"] = refreshed["token"]
+            if refreshed.get("expiry"):
+                data["expiry"] = refreshed["expiry"]
+            token_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            return data
+        except Exception:
+            return None
+
     def _load_google_credentials(self):
-        token_path = self.cfg.token_file
+        token_path = self._token_file
         if not token_path.exists():
             return None
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
+
+        try:
+            raw_data = json.loads(token_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+        # relay-issued token (access token + optional refresh via hosted relay, zero local client_secret!)
+        if raw_data.get("relay_mode"):
+            expiry_dt = None
+            if raw_data.get("expiry"):
+                try:
+                    parsed = datetime.fromisoformat(str(raw_data["expiry"]).replace("Z", "+00:00"))
+                    expiry_dt = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+                except Exception:
+                    expiry_dt = None
+            creds = Credentials(
+                token=raw_data.get("token"),
+                scopes=raw_data.get("scopes") or GOOGLE_SCOPES,
+                expiry=expiry_dt,
+            )
+            if creds.expired and raw_data.get("refresh_token"):
+                updated = self._refresh_relay_token_file(token_path, raw_data)
+                if not updated:
+                    return None
+                new_exp = None
+                if updated.get("expiry"):
+                    try:
+                        new_exp = datetime.fromisoformat(str(updated["expiry"]).replace("Z", "+00:00")).astimezone(
+                            timezone.utc
+                        ).replace(tzinfo=None)
+                    except Exception:
+                        new_exp = None
+                creds = Credentials(
+                    token=updated.get("token"),
+                    scopes=updated.get("scopes") or GOOGLE_SCOPES,
+                    expiry=new_exp,
+                )
+            return creds if creds.valid else None
 
         try:
             creds = Credentials.from_authorized_user_file(str(token_path), GOOGLE_SCOPES)
@@ -158,32 +264,34 @@ class CalendarManager:
             return creds
         return None
 
+    def _create_google_flow(self, redirect_uri: str):
+        from google_auth_oauthlib.flow import Flow
+
+        if self.cfg.credentials_file.exists() and self.cfg.credentials_file.is_file():
+            return Flow.from_client_secrets_file(
+                str(self.cfg.credentials_file),
+                scopes=GOOGLE_SCOPES,
+                redirect_uri=redirect_uri,
+            )
+        return Flow.from_client_config(
+            self._build_client_config_from_env(redirect_uri),
+            scopes=GOOGLE_SCOPES,
+            redirect_uri=redirect_uri,
+        )
+
     def start_google_oauth(self, redirect_uri: str) -> dict[str, Any]:
         """Generate Google OAuth2 authorization URL for direct browser sign-in."""
-        if not self.has_google_credentials_file():
+        if not self.has_local_google_oauth():
             return {
                 "ok": False,
                 "error": (
                     "One-time Google Cloud OAuth Client ID is not configured yet. "
-                    "Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .env (or place credentials.json in the project folder), "
+                    "Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .env (or set OAUTH_RELAY_URL / place credentials.json), "
                     "then restart and click Sign in with Google Calendar."
                 ),
             }
         try:
-            from google_auth_oauthlib.flow import Flow
-
-            if self.cfg.credentials_file.exists() and self.cfg.credentials_file.is_file():
-                flow = Flow.from_client_secrets_file(
-                    str(self.cfg.credentials_file),
-                    scopes=GOOGLE_SCOPES,
-                    redirect_uri=redirect_uri,
-                )
-            else:
-                flow = Flow.from_client_config(
-                    self._build_client_config_from_env(redirect_uri),
-                    scopes=GOOGLE_SCOPES,
-                    redirect_uri=redirect_uri,
-                )
+            flow = self._create_google_flow(redirect_uri)
             auth_url, state = flow.authorization_url(
                 access_type="offline",
                 include_granted_scopes="true",
@@ -200,31 +308,192 @@ class CalendarManager:
         if flow is None:
             return {
                 "ok": False,
-                "error": "OAuth session expired or invalid state parameter. Please click 'Connect Google Calendar' again.",
+                "error": "OAuth session expired or invalid state parameter. Please click 'Sign in with Google Calendar' again.",
             }
         try:
-            # Allow localhost HTTP callback and Google's scope normalization on local dev machines
             os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
             os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
             flow.fetch_token(authorization_response=authorization_response_url)
             creds = flow.credentials
-            self.cfg.token_file.write_text(creds.to_json(), encoding="utf-8")
+            self._token_file.write_text(creds.to_json(), encoding="utf-8")
             status = self.get_status(requested_mode="google")
             return {"ok": True, "status": status}
         except Exception as exc:
             return {"ok": False, "error": f"Google OAuth token exchange failed: {exc}"}
 
+    # hosted oauth relay (server side and local client side)
+
+    def _prune_relay_state(self) -> None:
+        now = time.monotonic()
+        self._pending_relay_flows = {k: v for k, v in self._pending_relay_flows.items() if now - v["created_at"] < 600}
+        self._relay_exchange_codes = {k: v for k, v in self._relay_exchange_codes.items() if now - v["created_at"] < 90}
+        self._pending_client_nonces = {k: ts for k, ts in self._pending_client_nonces.items() if now - ts < 600}
+
+    def start_relay_server_oauth(self, relay_callback_uri: str, local_callback: str, nonce: str) -> dict[str, Any]:
+        """Hosted server side: validate localhost callback and redirect user to Google consent screen."""
+        self._prune_relay_state()
+        if not self.has_local_google_oauth():
+            return {"ok": False, "error": "Hosted relay does not have GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET configured."}
+        valid, err = validate_local_relay_callback(local_callback)
+        if not valid:
+            return {"ok": False, "error": err}
+        if not nonce or len(nonce) < 12 or len(nonce) > 128:
+            return {"ok": False, "error": "Invalid CSRF nonce."}
+        try:
+            flow = self._create_google_flow(relay_callback_uri)
+            auth_url, state = flow.authorization_url(
+                access_type="offline",
+                include_granted_scopes="true",
+                prompt="consent",
+            )
+            self._pending_relay_flows[state] = {
+                "flow": flow,
+                "local_callback": local_callback.strip(),
+                "nonce": nonce.strip(),
+                "created_at": time.monotonic(),
+            }
+            return {"ok": True, "auth_url": auth_url, "state": state}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to start relay OAuth flow: {exc}"}
+
+    def finish_relay_server_oauth(self, state: str, authorization_response_url: str) -> dict[str, Any]:
+        """Hosted server side: exchange Google code and mint a one-time 90s exchange_code for localhost."""
+        self._prune_relay_state()
+        entry = self._pending_relay_flows.pop(state, None)
+        if not entry:
+            return {"ok": False, "error": "Relay OAuth session expired or invalid state."}
+        try:
+            os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+            os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+            flow = entry["flow"]
+            flow.fetch_token(authorization_response=authorization_response_url)
+            creds = flow.credentials
+            expiry_iso = (
+                creds.expiry.replace(tzinfo=timezone.utc).isoformat()
+                if getattr(creds, "expiry", None) is not None
+                else None
+            )
+            exchange_code = secrets.token_urlsafe(32)
+            self._relay_exchange_codes[exchange_code] = {
+                "token_payload": {
+                    "token": creds.token,
+                    "refresh_token": creds.refresh_token,
+                    "expiry": expiry_iso,
+                    "scopes": list(creds.scopes or GOOGLE_SCOPES),
+                },
+                "created_at": time.monotonic(),
+            }
+            qs = urllib.parse.urlencode({"exchange_code": exchange_code, "nonce": entry["nonce"]})
+            return {"ok": True, "redirect_url": f"{entry['local_callback']}?{qs}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Relay OAuth token exchange failed: {exc}"}
+
+    def consume_relay_exchange_code(self, exchange_code: str) -> dict[str, Any]:
+        """Hosted server side: return token payload ONCE and delete the single-use exchange_code."""
+        self._prune_relay_state()
+        entry = self._relay_exchange_codes.pop((exchange_code or "").strip(), None)
+        if not entry:
+            return {"ok": False, "error": "Invalid or expired exchange_code."}
+        return {"ok": True, **entry["token_payload"]}
+
+    def refresh_token_via_server(self, refresh_token: str) -> dict[str, Any]:
+        """Hosted server side: refresh an access token using the server's hidden client_secret."""
+        if not self.has_local_google_oauth():
+            return {"ok": False, "error": "Server OAuth credentials are not configured."}
+        if not refresh_token or not isinstance(refresh_token, str):
+            return {"ok": False, "error": "Missing refresh_token."}
+        try:
+            from google.auth.transport.requests import Request
+            from google.oauth2.credentials import Credentials
+
+            client_id = self.cfg.google_client_id
+            client_secret = self.cfg.google_client_secret
+            if (not client_id or not client_secret) and self.cfg.credentials_file.exists():
+                raw = json.loads(self.cfg.credentials_file.read_text(encoding="utf-8"))
+                blk = raw.get("web") or raw.get("installed") or {}
+                client_id = blk.get("client_id", "")
+                client_secret = blk.get("client_secret", "")
+
+            creds = Credentials(
+                token=None,
+                refresh_token=refresh_token.strip(),
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=client_id,
+                client_secret=client_secret,
+                scopes=GOOGLE_SCOPES,
+            )
+            creds.refresh(Request())
+            expiry_iso = (
+                creds.expiry.replace(tzinfo=timezone.utc).isoformat()
+                if getattr(creds, "expiry", None) is not None
+                else None
+            )
+            return {"ok": True, "token": creds.token, "expiry": expiry_iso}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to refresh Google access token: {exc}"}
+
+    def start_relay_client_oauth(self, local_callback_uri: str) -> dict[str, Any]:
+        """Local client side: build redirect URL to hosted OAuth relay with fresh CSRF nonce."""
+        self._prune_relay_state()
+        if not self.has_oauth_relay():
+            return {"ok": False, "error": "OAUTH_RELAY_URL is not configured."}
+        nonce = secrets.token_urlsafe(24)
+        self._pending_client_nonces[nonce] = time.monotonic()
+        qs = urllib.parse.urlencode({"local_callback": local_callback_uri, "nonce": nonce})
+        return {"ok": True, "auth_url": f"{self.cfg.oauth_relay_url}/oauth/relay/start?{qs}", "nonce": nonce}
+
+    def finish_relay_client_oauth(
+        self,
+        exchange_code: str,
+        nonce: str,
+        token_payload_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Local client side: verify CSRF nonce, exchange code over HTTPS, and save local relay token."""
+        self._prune_relay_state()
+        if not nonce or nonce not in self._pending_client_nonces:
+            return {"ok": False, "error": "Invalid or expired OAuth CSRF nonce. Please click Sign in again."}
+        self._pending_client_nonces.pop(nonce, None)
+
+        if token_payload_override is not None:
+            payload = token_payload_override
+        else:
+            if not self.has_oauth_relay():
+                return {"ok": False, "error": "OAUTH_RELAY_URL is not configured."}
+            try:
+                body = json.dumps({"exchange_code": exchange_code}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{self.cfg.oauth_relay_url}/oauth/relay/exchange",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                return {"ok": False, "error": f"Failed to exchange relay code: {exc}"}
+
+        if not payload.get("ok") or not payload.get("token"):
+            return {"ok": False, "error": payload.get("error", "Relay did not return a valid token.")}
+
+        saved = {
+            "relay_mode": True,
+            "relay_url": self.cfg.oauth_relay_url,
+            "token": payload["token"],
+            "refresh_token": payload.get("refresh_token"),
+            "expiry": payload.get("expiry"),
+            "scopes": payload.get("scopes") or GOOGLE_SCOPES,
+        }
+        self._token_file.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        return {"ok": True, "status": self.get_status(requested_mode="google")}
+
     def disconnect_google(self) -> dict[str, Any]:
         """Sign out of Google Calendar: best-effort OAuth token revocation + delete local token.json."""
         revoked_remote = False
-        if self.cfg.token_file.exists():
+        if self._token_file.exists():
             try:
-                token_data = json.loads(self.cfg.token_file.read_text(encoding="utf-8"))
+                token_data = json.loads(self._token_file.read_text(encoding="utf-8"))
                 token_to_revoke = token_data.get("refresh_token") or token_data.get("token")
                 if token_to_revoke:
-                    import urllib.parse
-                    import urllib.request
-
                     req = urllib.request.Request(
                         "https://oauth2.googleapis.com/revoke",
                         data=urllib.parse.urlencode({"token": token_to_revoke}).encode("utf-8"),
@@ -235,7 +504,7 @@ class CalendarManager:
                         revoked_remote = resp.status == 200
             except Exception:
                 revoked_remote = False
-            self.cfg.token_file.unlink(missing_ok=True)
+            self._token_file.unlink(missing_ok=True)
         self._pending_oauth_flows.clear()
         return {
             "ok": True,
@@ -251,26 +520,24 @@ class CalendarManager:
 
         return build("calendar", "v3", credentials=creds, cache_discovery=False)
 
-    # ------------------------------------------------------------------
-    # Sandbox storage helpers
-    # ------------------------------------------------------------------
+    # local sandbox calendar storage helpers
 
     def _ensure_sandbox_initialized(self) -> None:
-        if self.cfg.sandbox_calendar_file.exists():
+        if self._sandbox_file.exists():
             return
         self.reset_sandbox(seed_demo_busy_slots=True)
 
     def _read_sandbox(self) -> dict[str, Any]:
         self._ensure_sandbox_initialized()
         try:
-            return json.loads(self.cfg.sandbox_calendar_file.read_text(encoding="utf-8"))
+            return json.loads(self._sandbox_file.read_text(encoding="utf-8"))
         except Exception:
             self.reset_sandbox(seed_demo_busy_slots=True)
-            return json.loads(self.cfg.sandbox_calendar_file.read_text(encoding="utf-8"))
+            return json.loads(self._sandbox_file.read_text(encoding="utf-8"))
 
     def _write_sandbox(self, data: dict[str, Any]) -> None:
-        self.cfg.sandbox_calendar_file.parent.mkdir(parents=True, exist_ok=True)
-        self.cfg.sandbox_calendar_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        self._sandbox_file.parent.mkdir(parents=True, exist_ok=True)
+        self._sandbox_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
     def reset_sandbox(self, seed_demo_busy_slots: bool = True) -> dict[str, Any]:
         """Reset local sandbox calendar, optionally seeding realistic existing commitments."""
@@ -280,7 +547,7 @@ class CalendarManager:
         events: list[dict[str, Any]] = []
 
         if seed_demo_busy_slots:
-            # Seed two realistic existing commitments over the upcoming week so conflict detection works out of the box
+            # seed two realistic existing commitments over the upcoming week so conflict detection works out of the box
             tomorrow = (now + timedelta(days=1)).replace(hour=18, minute=30, second=0, microsecond=0)
             in_three_days = (now + timedelta(days=3)).replace(hour=19, minute=0, second=0, microsecond=0)
             events = [
@@ -347,9 +614,7 @@ class CalendarManager:
         self._write_sandbox(data)
         return {"ok": True, "event": ev}
 
-    # ------------------------------------------------------------------
-    # Unified Calendar Operations
-    # ------------------------------------------------------------------
+    # unified calendar crud operations
 
     def resolve_active_mode(self, requested_mode: str = "auto") -> str:
         """Choose 'google_calendar' or 'sandbox' cleanly."""
@@ -357,7 +622,7 @@ class CalendarManager:
             return "sandbox"
         if requested_mode == "google":
             return "google_calendar" if self._load_google_credentials() else "sandbox"
-        # auto: use Google Calendar whenever connected, else Sandbox
+        # auto: use google calendar whenever connected, else sandbox
         return "google_calendar" if self._load_google_credentials() else "sandbox"
 
     def get_status(self, requested_mode: str = "auto") -> dict[str, Any]:
@@ -457,7 +722,7 @@ class CalendarManager:
             except Exception as exc:
                 return {"ok": False, "error": f"Google Calendar API error while listing events: {exc}"}
 
-        # Sandbox mode
+        # sandbox mode
         data = self._read_sandbox()
         matched: list[dict[str, Any]] = []
         for ev in data.get("events", []):
@@ -523,7 +788,7 @@ class CalendarManager:
             if service is None:
                 return {"ok": False, "error": "Google Calendar is not authenticated."}
 
-            # Idempotency check against existing private fingerprint
+            # idempotency check against existing private fingerprint
             if skip_if_duplicate:
                 try:
                     existing_check = (
@@ -578,7 +843,7 @@ class CalendarManager:
             except Exception as exc:
                 return {"ok": False, "error": f"Google Calendar insert error for '{title}': {exc}"}
 
-        # Sandbox mode
+        # sandbox mode
         data = self._read_sandbox()
         if skip_if_duplicate:
             for existing in data.get("events", []):
@@ -804,9 +1069,7 @@ class CalendarManager:
             "course_code_filter": norm_course,
         }
 
-    # ------------------------------------------------------------------
-    # RFC 5545 .ics export with email & display VALARMs
-    # ------------------------------------------------------------------
+    # rfc 5545 .ics export with email and popup alarms
 
     def export_agent_events_ics(
         self,

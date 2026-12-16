@@ -187,7 +187,7 @@ def test_single_file_agent_loop_and_live_analytics(tmp_path: Path):
     assert tel["email_reminders_configured"] >= 2
     assert tel["ics_download_url"] is not None
 
-    # Verify live analytics distribution captured Gemini LLM + Document + Calendar + Planning calls
+    # verify live analytics distribution captured gemini llm + document + calendar + planning calls
     run_a = result["analytics"]["run"]
     assert run_a["gemini_llm_calls"] == 7
     assert run_a["gemini_tokens"]["total"] == 7 * 165
@@ -214,21 +214,21 @@ def test_fastapi_gui_signout_and_analytics_endpoints(tmp_path: Path):
     assert health["ok"] is True
     assert "analytics" in health
 
-    # Test Sign Out removes token.json cleanly
+    # test sign out removes token.json cleanly
     cfg.token_file.write_text('{"token": "dummy"}', encoding="utf-8")
     assert cfg.token_file.exists()
     signout_resp = client.post("/auth/google/signout").json()
     assert signout_resp["ok"] is True
     assert not cfg.token_file.exists()
 
-    # Test analytics endpoint & reset
+    # test analytics endpoint & reset
     an = client.get("/api/analytics").json()
     assert an["ok"] is True
     assert an["session"]["total_calls"] == 0
     rst = client.post("/api/analytics/reset").json()
     assert rst["ok"] is True
 
-    # Load 1-min demo PDF & spoofed edge case
+    # load 1-min demo pdf & spoofed edge case
     demo_resp = client.post("/api/demos/load/demo_course_plan_1min.pdf").json()
     assert demo_resp["ok"] is True
     assert demo_resp["preflight_check"]["is_valid"] is True

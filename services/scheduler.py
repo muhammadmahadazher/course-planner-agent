@@ -37,7 +37,7 @@ def compute_event_fingerprint(course_code: str, title: str, start_iso: str) -> s
     """Generate a deterministic fingerprint to prevent duplicate scheduling on re-uploads."""
     norm_course = re.sub(r"\s+", " ", (course_code or "GENERAL").strip().upper())
     norm_title = re.sub(r"[^a-z0-9]+", " ", (title or "").strip().lower()).strip()
-    # Normalize start to minute-and-second precision in UTC if parseable
+    # normalize start to minute-and-second precision in utc if parseable
     try:
         dt = datetime.fromisoformat(start_iso.strip().replace("Z", "+00:00"))
         norm_start = dt.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S")
@@ -87,7 +87,7 @@ def analyze_schedule_and_conflicts(
             "error": "No proposed events were provided for analysis.",
         }
 
-    # Parse existing calendar events
+    # parse existing calendar events
     parsed_existing: list[dict[str, Any]] = []
     existing_fingerprints: set[str] = set()
     busy_intervals: list[tuple[datetime, datetime]] = []
@@ -190,7 +190,7 @@ def analyze_schedule_and_conflicts(
                 }
             )
 
-        # Past event warning (allow 10s clock skew)
+        # past event warning (allow 10s clock skew)
         if s_dt < (now_dt - timedelta(seconds=10)):
             past_events.append(
                 {
@@ -202,7 +202,7 @@ def analyze_schedule_and_conflicts(
                 }
             )
 
-        # Check reminders wouldn't fire strictly in the past for near-term demo events
+        # check reminders wouldn't fire strictly in the past for near-term demo events
         if email_mins and isinstance(email_mins, list):
             for mins in email_mins:
                 try:
@@ -225,7 +225,7 @@ def analyze_schedule_and_conflicts(
                 except Exception:
                     validation_errors.append({"index": idx, "title": title, "error": f"Non-integer reminder minutes: {mins}"})
 
-        # Track study workload & multi-course balance
+        # track study workload & multi-course balance
         norm_course = (course_code or "GENERAL").strip().upper()
         per_course_counts[norm_course] = per_course_counts.get(norm_course, 0) + 1
         if ev_type in {"study_session", "milestone_check"}:
@@ -253,7 +253,7 @@ def analyze_schedule_and_conflicts(
 
     all_busy = list(busy_intervals) + [(p["start"], p["end"]) for p in parsed_proposed]
 
-    # Check conflicts with existing calendar events
+    # check conflicts with existing calendar events
     for p in parsed_proposed:
         for ex in parsed_existing:
             if ex["fingerprint"] and ex["fingerprint"] == p["fingerprint"]:
@@ -282,7 +282,7 @@ def analyze_schedule_and_conflicts(
                     }
                 )
 
-    # Check internal overlaps between proposed events
+    # check internal overlaps between proposed events
     for i in range(len(parsed_proposed)):
         for j in range(i + 1, len(parsed_proposed)):
             a, b = parsed_proposed[i], parsed_proposed[j]
@@ -302,7 +302,7 @@ def analyze_schedule_and_conflicts(
         if mins > 360  # > 6 hours/day
     ]
 
-    # Multi-course crunch detection (same day has graded exams/deadlines from 2+ distinct courses)
+    # multi-course crunch detection (same day has graded exams/deadlines from 2+ distinct courses)
     multi_course_crunch_days: list[dict[str, Any]] = []
     for day, graded_items in sorted(daily_graded_by_course.items()):
         distinct_courses = sorted({item["course_code"] for item in graded_items})
@@ -319,7 +319,7 @@ def analyze_schedule_and_conflicts(
                 }
             )
 
-    # Check whether every course got at least one proactive study/prep checkpoint
+    # check whether every course got at least one proactive study/prep checkpoint
     courses_missing_study_prep = [
         c for c in sorted(per_course_counts) if per_course_study_counts.get(c, 0) == 0
     ]
@@ -334,7 +334,7 @@ def analyze_schedule_and_conflicts(
             }
         )
 
-    # Check 1-minute span compliance if requested
+    # check 1-minute span compliance if requested
     span_info: dict[str, Any] = {}
     if parsed_proposed:
         earliest = min(p["start"] for p in parsed_proposed)
