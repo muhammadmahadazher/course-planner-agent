@@ -174,3 +174,29 @@ def test_proxy_https_redirect_uri_detection(tmp_path: Path):
     assert resp.status_code in (302, 307)
     loc = resp.headers["location"]
     assert "https%3A%2F%2Fcourse-planner-agent.onrender.com%2Fauth%2Fgoogle%2Fcallback" in loc
+
+
+def test_hf_space_https_and_default_relay_url(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("OAUTH_RELAY_URL", raising=False)
+    monkeypatch.delenv("SPACE_ID", raising=False)
+    local_cfg = AppConfig(project_root=tmp_path)
+    assert local_cfg.oauth_relay_url == "https://mma08-course-planner-agent.hf.space"
+
+    monkeypatch.setenv("SPACE_ID", "mma08/course-planner-agent")
+    space_cfg = AppConfig(
+        project_root=tmp_path,
+        google_client_id="test-client.apps.googleusercontent.com",
+        google_client_secret="test-secret",
+    )
+    assert space_cfg.multi_user_sessions is True
+    assert space_cfg.oauth_relay_url == ""
+
+    app = create_app(space_cfg)
+    client = TestClient(app)
+    resp = client.get(
+        "/auth/google/start",
+        headers={"host": "mma08-course-planner-agent.hf.space"},
+        follow_redirects=False,
+    )
+    assert resp.status_code in (302, 307)
+    assert "https%3A%2F%2Fmma08-course-planner-agent.hf.space%2Fauth%2Fgoogle%2Fcallback" in resp.headers["location"]

@@ -5,6 +5,9 @@
 ### Autonomous Multi-Tool Google Gemini Agent for Semester Planning & Google Calendar Automation
 
 <p>
+  <a href="https://mma08-course-planner-agent.hf.space">
+    <img src="https://img.shields.io/badge/Live_Demo-Hugging_Face_Space-FFD21E?logo=huggingface&logoColor=black" alt="Live Demo on Hugging Face Spaces" />
+  </a>
   <a href="https://github.com/muhammadmahadazher/course-planner-agent/actions/workflows/ci.yml">
     <img src="https://github.com/muhammadmahadazher/course-planner-agent/actions/workflows/ci.yml/badge.svg" alt="Tests" />
   </a>
@@ -22,12 +25,13 @@
 </p>
 
 <p>
+  <a href="https://mma08-course-planner-agent.hf.space"><strong>Try Live Online</strong></a> &bull;
   <a href="#-quick-start-3-steps">Quick Start</a> &bull;
   <a href="#-architecture--react-agent-flow">Architecture</a> &bull;
   <a href="#-why-an-ai-agent--plain-function-call">Agent vs. Function</a> &bull;
   <a href="#-project-layout">Project Layout</a> &bull;
   <a href="#-built-in-demo--edge-case-suite">Live Demos</a> &bull;
-  <a href="#-google-calendar-oauth-optional">Google Calendar Setup</a>
+  <a href="#-google-calendar-oauth--free-cloud-deploy">Google Calendar &amp; Cloud</a>
 </p>
 
 </div>
@@ -52,12 +56,12 @@ cd course-planner-agent
 
 > The launcher automatically creates `.venv`, installs all Python dependencies on first run, waits until the server passes `/api/health`, and opens **`http://127.0.0.1:8000`** in your browser.
 
-### 3. Add your free Google AI Studio API Key & start planning
-- Grab a free key at **[aistudio.google.com/apikey](https://aistudio.google.com/apikey)**.
-- Paste it directly into the top bar of the Web UI *(or place `GEMINI_API_KEY=your_key` inside `.env`)*.
+### 3. Add your free Google AI Studio API Key & Sign in with Google
+- Grab a free key at **[aistudio.google.com/apikey](https://aistudio.google.com/apikey)** and paste it into the top bar of the Web UI *(or place `GEMINI_API_KEY=your_key` inside `.env`)*.
+- Click **Sign in with Google Calendar** — 1-click Google OAuth works out of the box via the hosted Hugging Face Space relay *(no Google Cloud setup or `credentials.json` needed!)*, or keep **Local Sandbox Mode** for offline testing.
 - Pick any **Quick Demo Course** (or drop your own `.pdf` / `.docx` syllabi) and click **Run Course Planner Agent**!
 
-> **Works immediately out of the box:** If you haven't connected Google Calendar yet, the app automatically runs in **Local Sandbox Mode** (complete with seeded busy slots so you can test conflict detection right away). Connect your live Google Calendar anytime in 2 minutes using [SETUP_GOOGLE_CALENDAR.md](SETUP_GOOGLE_CALENDAR.md).
+> **Zero-Install Option:** You can also open the live hosted app directly in your browser at **[mma08-course-planner-agent.hf.space](https://mma08-course-planner-agent.hf.space)** *(each browser gets its own isolated session cookie)*.
 
 ---
 
@@ -126,22 +130,24 @@ A regular function follows one hardcoded path. **Course Planner AI** dynamically
 ```text
 course-planner-agent/
 ├── agent_core.py                # Complete single-file AI Agent (scenarios, 13 tools, ReAct loop, analytics)
+├── app.py                       # Hugging Face Spaces entrypoint (FastAPI on port 7860)
 ├── cli.py                       # CLI launcher (`serve`, `plan`, `generate-demos`)
 ├── run.bat / run.sh             # One-click portable launchers (Windows / macOS / Linux)
+├── Dockerfile / render.yaml     # Container & cloud deployment manifests
 ├── services/                    # Supporting integrations & domain logic
-│   ├── config.py                # Environment, paths, timezone & OAuth auto-discovery
+│   ├── config.py                # Environment, paths, timezone & default OAuth relay config
 │   ├── models.py                # Pydantic request & file metadata schemas
 │   ├── documents.py             # Magic-byte validation, Word->PDF conversion, PDF/OCR extraction
-│   ├── calendar_service.py      # Google Calendar OAuth2 (Sign In + Sign Out), Sandbox, .ics export
+│   ├── calendar_service.py      # Google Calendar OAuth2 (Direct + Relay + Sign Out), Sandbox, .ics export
 │   ├── scheduler.py             # Conflict detection, multi-course crunch analysis, study-prep checks
 │   └── demos_generator.py       # Realistic raw demo syllabi & edge-case file generator
 ├── gui/                         # Lightweight Web UI & FastAPI Server
-│   ├── server.py                # REST API, SSE live agent stream, OAuth routes, /api/analytics
+│   ├── server.py                # REST API, SSE live agent stream, OAuth & relay routes, /api/analytics
 │   └── static/                  # Zero-build HTML / CSS / JS (2-input form, Sign Out, SVG Call Graphs)
 ├── demos/                       # Ready-to-run raw syllabi & edge-case test files
-├── tests/                       # Automated pytest suite (13 tests)
+├── tests/                       # Automated pytest suite (19 tests)
 ├── .github/workflows/ci.yml     # GitHub Actions CI running pytest on every push & PR
-└── SETUP_GOOGLE_CALENDAR.md     # 2-minute Google Cloud OAuth setup guide
+└── SETUP_GOOGLE_CALENDAR.md     # Optional self-hosted Google Cloud OAuth guide
 ```
 
 ---
@@ -167,23 +173,19 @@ All valid demo syllabi are written like **authentic raw university course plans*
 
 ---
 
-## 📅 Google Calendar OAuth & Free Cloud Deploy (Render)
+## 📅 Google Calendar OAuth & Free Cloud Deploy
 
 > **Why aren't Google OAuth credentials committed directly in this repo?**
-> Google requires an app `client_secret` (`GOCSPX-...`) during OAuth sign-in, and GitHub Push Protection automatically blocks and revokes any secret pushed to a public repository.
+> Google requires an app `client_secret` (`GOCSPX-...`) during OAuth sign-in, and GitHub Push Protection blocks secrets in public repos. Instead, the OAuth credentials live safely inside encrypted **Hugging Face Space Secrets**, powering both the live hosted app and the built-in localhost OAuth relay!
 
-You have **three easy ways** to use real Google Calendar with 1-click **Sign in with Google Calendar**:
+You have **three ways** to use Google Calendar:
 
-1. **Instant Offline Testing (Zero Setup):** Runs out of the box in **Local Sandbox Mode** (with seeded busy slots + `.ics` download).
-2. **Deploy Free on Render.com (Recommended — Live URL + Local 1-Click Relay):**
-   - Includes a ready-to-use **[`render.yaml`](render.yaml)** Blueprint.
-   - Connect this repo on [Render.com](https://dashboard.render.com/) (**Free Tier**), add your `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` safely in Render's encrypted **Environment Variables**, and add these two Redirect URIs in Google Cloud Console:
-     - `https://<your-app>.onrender.com/auth/google/callback`
-     - `https://<your-app>.onrender.com/oauth/relay/callback`
-   - Once live, **anyone** can either:
-     - Use the live hosted URL directly with isolated per-browser Google Calendar sessions, **OR**
-     - Set `OAUTH_RELAY_URL=https://<your-app>.onrender.com` locally to get **1-click Google Sign-In inside `run.bat`** with zero local `client_secret` (strictly restricted to `http://127.0.0.1` / `localhost` with single-use 90s exchange codes + CSRF nonces).
-3. **Self-Hosted Local OAuth:** Follow the 2-minute guide in **[SETUP_GOOGLE_CALENDAR.md](SETUP_GOOGLE_CALENDAR.md)** and drop your `client_secret_*.json` (or `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` in `.env`) locally.
+1. **Instant 1-Click Sign-In (Built-In Default):**
+   - Open **[mma08-course-planner-agent.hf.space](https://mma08-course-planner-agent.hf.space)** directly in your browser, **OR** run **`run.bat` / `./run.sh`** locally and click **Sign in with Google Calendar**.
+   - Local runs automatically use the hosted OAuth relay (`OAUTH_RELAY_URL=https://mma08-course-planner-agent.hf.space`), strictly restricted to `http://127.0.0.1` / `localhost` with single-use 90-second exchange codes and CSRF nonces — so `client_secret` never touches your machine or GitHub.
+   - *(On Google's unverified developer warning screen, click **Advanced → Go to CoursePlan (unsafe)** to approve Calendar access for your own account.)*
+2. **Instant Offline Testing (Zero Auth):** Switch to **Local Sandbox Mode** anytime to test conflict detection, multi-course planning, and downloadable `.ics` exports without signing in.
+3. **Self-Host Your Own Credentials:** Set `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` in your own Hugging Face Space Secrets / `.env`, or follow **[SETUP_GOOGLE_CALENDAR.md](SETUP_GOOGLE_CALENDAR.md)**.
 
 ---
 

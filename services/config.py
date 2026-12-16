@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -47,6 +48,9 @@ def get_system_timezone_name() -> str:
     return "UTC"
 
 
+DEFAULT_OAUTH_RELAY_URL = "https://mma08-course-planner-agent.hf.space"
+
+
 @dataclass
 class AppConfig:
     """Centralized runtime settings."""
@@ -59,7 +63,11 @@ class AppConfig:
     google_client_id: str = field(default_factory=lambda: os.getenv("GOOGLE_CLIENT_ID", "").strip())
     google_client_secret: str = field(default_factory=lambda: os.getenv("GOOGLE_CLIENT_SECRET", "").strip())
     oauth_relay_url: str = field(
-        default_factory=lambda: os.getenv("OAUTH_RELAY_URL", "").strip().rstrip("/")
+        default_factory=lambda: (
+            ""
+            if os.getenv("SPACE_ID", "").strip()
+            else os.getenv("OAUTH_RELAY_URL", DEFAULT_OAUTH_RELAY_URL).strip().rstrip("/")
+        )
     )
     multi_user_sessions: bool = field(
         default_factory=lambda: (
@@ -75,6 +83,11 @@ class AppConfig:
 
     @property
     def runtime_dir(self) -> Path:
+        raw = os.getenv("RUNTIME_DATA_DIR", "").strip()
+        if raw:
+            return Path(raw).resolve()
+        if os.getenv("SPACE_ID", "").strip():
+            return Path(tempfile.gettempdir()) / "course_planner_runtime"
         return self.project_root / "runtime_data"
 
     @property
