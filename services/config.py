@@ -65,6 +65,7 @@ class AppConfig:
         default_factory=lambda: (
             os.getenv("MULTI_USER_SESSIONS", "").strip().lower() in {"1", "true", "yes"}
             or os.getenv("RENDER", "").strip().lower() in {"1", "true", "yes"}
+            or bool(os.getenv("SPACE_ID", "").strip())
         )
     )
     app_host: str = field(default_factory=lambda: os.getenv("APP_HOST", "127.0.0.1").strip() or "127.0.0.1")
