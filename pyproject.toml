@@ -42,3 +42,4 @@ packages = ["services", "gui"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+testpaths = ["tests"]

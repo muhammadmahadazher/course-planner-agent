@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Course Planner AI Agent</title>
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.0" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Course Planner AI Agent</h1>
+      <span class="subtitle">Single-File Agent Core (<code>agent_core.py</code>) &bull; PDF/Word &rarr; Google Calendar</span>
+    </div>
+
+    <div class="topbar-right">
+      <div class="inline-field">
+        <input type="password" id="apiKeyInput" placeholder="Gemini API Key (or .env)" autocomplete="off" />
+        <button type="button" id="toggleKeyBtn" class="btn btn-light btn-sm">Show</button>
+      </div>
+      <select id="modelSelect" title="Gemini Model">
+        <option value="gemini-3.5-flash-lite" selected>gemini-3.5-flash-lite (Recommended)</option>
+        <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+        <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+        <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite</option>
+      </select>
+      <div id="topAuthBox" class="row-gap hidden">
+        <span id="topUserEmail" class="pill pill-google"></span>
+        <button type="button" id="topSignOutBtn" class="btn btn-danger btn-sm">Sign Out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- LEFT: Single Unified 2-Input Form -->
+    <section class="col-left">
+      <div class="card">
+        <div class="card-head">
+          <h2>Course Planner Inputs</h2>
+          <button type="button" id="newSessionBtn" class="btn btn-light btn-sm">Reset</button>
+        </div>
+
+        <!-- INPUT 1: PDF / WORD FILE(S) (SINGLE OR MULTI-COURSE) -->
+        <div class="input-section">
+          <div class="input-title">
+            <span class="step-num">1</span>
+            <strong>Course Plan File(s) (PDF or Word)</strong>
+          </div>
+
+          <div id="dropZone" class="drop-zone" tabindex="0">
+            <input type="file" id="fileInput" multiple hidden />
+            <p class="drop-title">Drop one or multiple <strong>.pdf</strong> / <strong>.docx</strong> syllabi here, or click to browse</p>
+            <p class="hint">Supports multiple courses at once. Word files convert to PDF first; invalid files are refused.</p>
+          </div>
+
+          <div id="selectedFilesList" class="file-list hidden"></div>
+
+          <div class="section-label">Quick Demo Courses</div>
+          <div class="chip-grid">
+            <button type="button" class="chip-btn" data-demos="demo_course_plan_1min.pdf" data-onemin="true">1-Min CS-401 (PDF)</button>
+            <button type="button" class="chip-btn" data-demos="demo_course_plan_1min.docx" data-onemin="true">1-Min SE-305 (Word)</button>
+            <button type="button" class="chip-btn chip-multi" data-demos="demo_course_plan_1min.pdf,demo_course_plan_1min.docx" data-onemin="true">2-Course 1-Min (PDF+Word)</button>
+            <button type="button" class="chip-btn chip-multi" data-demos="demo_full_semester_syllabus.pdf,demo_full_semester_course2.docx" data-onemin="false">2-Course Semester (PDF+Word)</button>
+          </div>
+
+          <div class="section-label">Edge-Case Tests (Refusal Proof)</div>
+          <div class="chip-grid">
+            <button type="button" class="chip-btn chip-warn" data-demos="invalid_not_a_course_plan.pdf" data-onemin="false">Non-Syllabus PDF</button>
+            <button type="button" class="chip-btn chip-warn" data-demos="fake_spoofed_extension.pdf" data-onemin="false">Spoofed .pdf</button>
+            <button type="button" class="chip-btn chip-warn" data-demos="unsupported_notes.txt" data-onemin="false">Invalid .txt</button>
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <!-- INPUT 2: GOOGLE CALENDAR OAUTH (SIGN IN / SIGN OUT) -->
+        <div class="input-section">
+          <div class="input-title">
+            <span class="step-num">2</span>
+            <strong>Google Calendar Account</strong>
+            <span id="calendarBadge" class="pill pill-sandbox" style="margin-left:auto;">Sandbox Mode</span>
+          </div>
+
+          <div class="field">
+            <label for="calendarModeSelect">Calendar Mode</label>
+            <select id="calendarModeSelect">
+              <option value="auto" selected>Google Calendar (falls back to Sandbox if signed out)</option>
+              <option value="google">Google Calendar (Live Gmail Reminders)</option>
+              <option value="sandbox">Local Sandbox (Offline Test Mode)</option>
+            </select>
+          </div>
+
+          <div id="oauthInlineBox" class="oauth-box">
+            <div id="signedOutActions">
+              <a id="connectGoogleBtn" href="/auth/google/start" class="btn btn-primary btn-block">Sign in with Google Calendar</a>
+            </div>
+            <div id="signedInActions" class="signed-in-row hidden">
+              <div style="min-width:0;">
+                <div class="hint">Signed in as</div>
+                <strong id="signedInEmail" class="email-label"></strong>
+              </div>
+              <button type="button" id="signOutBtn" class="btn btn-danger btn-sm">Sign Out</button>
+            </div>
+            <div id="oauthStatusHint" class="hint" style="margin-top:6px;">
+              Redirects to Google to approve Calendar access so events and email reminders go straight to your account.
+            </div>
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <!-- RUN CONTROLS -->
+        <label class="check-row">
+          <input type="checkbox" id="oneMinToggle" />
+          <span><strong>1-Minute Test Mode</strong> (schedule entire course over 60s starting ~2 min from now)</span>
+        </label>
+
+        <div class="field">
+          <label for="promptInput">Extra Instructions / Follow-up (optional)</label>
+          <textarea id="promptInput" rows="2" placeholder="Optional: e.g. 'Prefer evening study sessions' or follow-up 'Move Quiz 1 earlier'"></textarea>
+        </div>
+
+        <button type="button" id="runAgentBtn" class="btn btn-primary btn-block">Run Course Planner Agent</button>
+        <div id="envKeyBadge" class="hint" style="margin-top:6px;"></div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Stats, Trace, Live Call Graph, Final Plan, Calendar -->
+    <section class="col-right">
+      <div class="stats-bar">
+        <div class="stat"><span>Turns</span><strong id="mTurns">0</strong></div>
+        <div class="stat"><span>API + Tools</span><strong id="mTotalCalls">0</strong></div>
+        <div class="stat"><span>Word&rarr;PDF</span><strong id="mWordPdf">No</strong></div>
+        <div class="stat"><span>Conflicts</span><strong id="mConflicts">0</strong></div>
+        <div class="stat"><span>Events</span><strong id="mEvents">0</strong></div>
+        <div class="stat"><span>Email Reminders</span><strong id="mEmails">0</strong></div>
+      </div>
+
+      <div class="card output-card">
+        <div class="tabs">
+          <button type="button" class="tab-btn active" data-tab="traceTab">Agent Tool Trace</button>
+          <button type="button" class="tab-btn" data-tab="graphTab">Live Call Graph</button>
+          <button type="button" class="tab-btn" data-tab="summaryTab">Final Plan</button>
+          <button type="button" class="tab-btn" data-tab="calendarTab">Calendar &amp; Reminders</button>
+          <span id="runSpinner" class="spinner hidden">Running multi-tool agent...</span>
+        </div>
+
+        <!-- TAB 1: AGENT TOOL TRACE -->
+        <div id="traceTab" class="tab-pane active">
+          <div id="traceList" class="stack">
+            <p class="empty">Provide Input 1 (Course Plan PDF/Word) and Input 2 (Google Sign-In or Sandbox), then click <strong>Run Course Planner Agent</strong> to watch each autonomous tool call live.</p>
+          </div>
+        </div>
+
+        <!-- TAB 2: LIVE API & TOOL DISTRIBUTION GRAPH -->
+        <div id="graphTab" class="tab-pane">
+          <div class="cal-bar">
+            <div class="row-gap">
+              <button type="button" id="scopeRunBtn" class="btn btn-primary btn-sm">Current Run</button>
+              <button type="button" id="scopeSessionBtn" class="btn btn-light btn-sm">Session Total</button>
+            </div>
+            <div class="row-gap">
+              <span id="graphTokenSummary" class="hint">Tokens: 0</span>
+              <button type="button" id="resetGraphBtn" class="btn btn-light btn-sm">Reset Stats</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Total Calls</span>
+              <strong id="gTotalCalls">0</strong>
+            </div>
+            <div class="kpi-card kpi-llm">
+              <span class="kpi-label">Gemini LLM API</span>
+              <strong id="gLlmCalls">0</strong>
+            </div>
+            <div class="kpi-card kpi-cal">
+              <span class="kpi-label">Calendar API</span>
+              <strong id="gCalCalls">0</strong>
+            </div>
+            <div class="kpi-card kpi-doc">
+              <span class="kpi-label">Doc &amp; Planning</span>
+              <strong id="gDocPlanCalls">0</strong>
+            </div>
+          </div>
+
+          <div class="charts-grid">
+            <div class="chart-panel">
+              <h3>API &amp; Tool Category Distribution</h3>
+              <div class="donut-wrap">
+                <svg id="donutSvg" viewBox="0 0 180 180" class="donut-svg" aria-label="Call distribution chart"></svg>
+                <div id="categoryLegend" class="legend-list"></div>
+              </div>
+            </div>
+
+            <div class="chart-panel">
+              <h3>Calls by Tool &amp; Avg Latency</h3>
+              <div id="toolBarsList" class="tool-bars">
+                <p class="empty" style="padding:20px 0;">Run the agent to see live tool distribution.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="chart-panel" style="margin-top:12px;">
+            <h3>Live Execution Call Sequence (Chronological)</h3>
+            <div id="sequenceStrip" class="sequence-strip">
+              <span class="hint">Waiting for agent calls...</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: FINAL PLAN -->
+        <div id="summaryTab" class="tab-pane">
+          <div id="exportBar" class="row-gap hidden" style="margin-bottom:10px;">
+            <a id="icsDownloadBtn" href="#" class="btn btn-primary btn-sm hidden" download>Download .ics Backup</a>
+            <a id="convertedPdfBtn" href="#" class="btn btn-light btn-sm hidden" target="_blank">View Converted PDF</a>
+          </div>
+          <div id="summaryContent" class="markdown-body">
+            <p class="empty">The final schedule summary will appear here.</p>
+          </div>
+        </div>
+
+        <!-- TAB 4: CALENDAR & REMINDERS -->
+        <div id="calendarTab" class="tab-pane">
+          <div class="cal-bar">
+            <span id="calendarMetaInfo" class="hint">Loading...</span>
+            <div class="row-gap">
+              <button type="button" id="refreshCalBtn" class="btn btn-light btn-sm">Refresh</button>
+              <button type="button" id="injectConflictBtn" class="btn btn-light btn-sm">+ Test Conflict</button>
+              <button type="button" id="clearAgentEventsBtn" class="btn btn-danger btn-sm">Clear Events</button>
+            </div>
+          </div>
+          <div id="calendarEventsList" class="stack">
+            <p class="empty">No calendar events yet.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js?v=1.1.0"></script>
+</body>
+</html>
