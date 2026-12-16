@@ -1,0 +1,4 @@
+# Ensure portable cross-platform line endings for launchers
+*.sh text eol=lf
+*.bat text eol=crlf
+*.py text eol=lf

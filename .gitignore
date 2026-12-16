@@ -1,0 +1,29 @@
+# Environment & Secrets (NEVER commit real keys or OAuth tokens!)
+.env
+credentials.json
+token.json
+client_secret*.json
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime artifacts & uploads
+runtime_data/uploads/
+runtime_data/converted/
+runtime_data/exports/
+runtime_data/sandbox_calendar.json
+runtime_data/sessions/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
