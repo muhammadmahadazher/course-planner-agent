@@ -167,13 +167,23 @@ All valid demo syllabi are written like **authentic raw university course plans*
 
 ---
 
-## 📅 Google Calendar OAuth (Optional)
+## 📅 Google Calendar OAuth & Free Cloud Deploy (Render)
 
-The app works immediately in **Local Sandbox Mode**. To sync events and automated Gmail reminders directly with a real Google Calendar:
+> **Why aren't Google OAuth credentials committed directly in this repo?**
+> Google requires an app `client_secret` (`GOCSPX-...`) during OAuth sign-in, and GitHub Push Protection automatically blocks and revokes any secret pushed to a public repository.
 
-1. Follow the 2-minute guide in **[SETUP_GOOGLE_CALENDAR.md](SETUP_GOOGLE_CALENDAR.md)**.
-2. Drop your downloaded Google OAuth `client_secret_*.json` (or `credentials.json`) into the project root — or set `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` in `.env`.
-3. Restart the app and click **Sign in with Google Calendar** (and use **Sign Out** anytime to revoke the session).
+You have **three easy ways** to use real Google Calendar with 1-click **Sign in with Google Calendar**:
+
+1. **Instant Offline Testing (Zero Setup):** Runs out of the box in **Local Sandbox Mode** (with seeded busy slots + `.ics` download).
+2. **Deploy Free on Render.com (Recommended — Live URL + Local 1-Click Relay):**
+   - Includes a ready-to-use **[`render.yaml`](render.yaml)** Blueprint.
+   - Connect this repo on [Render.com](https://dashboard.render.com/) (**Free Tier**), add your `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` safely in Render's encrypted **Environment Variables**, and add these two Redirect URIs in Google Cloud Console:
+     - `https://<your-app>.onrender.com/auth/google/callback`
+     - `https://<your-app>.onrender.com/oauth/relay/callback`
+   - Once live, **anyone** can either:
+     - Use the live hosted URL directly with isolated per-browser Google Calendar sessions, **OR**
+     - Set `OAUTH_RELAY_URL=https://<your-app>.onrender.com` locally to get **1-click Google Sign-In inside `run.bat`** with zero local `client_secret` (strictly restricted to `http://127.0.0.1` / `localhost` with single-use 90s exchange codes + CSRF nonces).
+3. **Self-Hosted Local OAuth:** Follow the 2-minute guide in **[SETUP_GOOGLE_CALENDAR.md](SETUP_GOOGLE_CALENDAR.md)** and drop your `client_secret_*.json` (or `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` in `.env`) locally.
 
 ---
 

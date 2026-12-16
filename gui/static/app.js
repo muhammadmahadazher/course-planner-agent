@@ -180,9 +180,7 @@
     renderGraphs();
   }
 
-  // ------------------------------------------------------------------
-  // Live SVG Call Distribution & Per-Tool Graphs
-  // ------------------------------------------------------------------
+  // live svg call distribution and per-tool charts
   function getActiveAnalytics() {
     if (state.graphScope === "run" && state.runAnalytics) return state.runAnalytics;
     if (state.sessionAnalytics) return state.sessionAnalytics;
@@ -209,7 +207,7 @@
     const tok = a.gemini_tokens || { prompt: 0, output: 0, total: 0 };
     $("graphTokenSummary").textContent = `Gemini Tokens: ${tok.total.toLocaleString()} (in: ${tok.prompt.toLocaleString()}, out: ${tok.output.toLocaleString()})`;
 
-    // 1. Render SVG Donut Chart
+    // 1. render svg donut chart
     const svg = $("donutSvg");
     const r = 64;
     const cx = 90;
@@ -244,7 +242,7 @@
       `;
     }
 
-    // 2. Category Legend
+    // 2. category legend
     $("categoryLegend").innerHTML = keys
       .map((k) => {
         const val = Number(dist[k] || 0);
@@ -261,7 +259,7 @@
       })
       .join("");
 
-    // 3. Per-Tool Horizontal Bars
+    // 3. per-tool horizontal bars
     const stats = a.per_tool_stats || [];
     const barsEl = $("toolBarsList");
     if (!stats.length && !(dist.gemini_llm > 0)) {
@@ -294,7 +292,7 @@
         .join("");
     }
 
-    // 4. Chronological Execution Sequence Strip
+    // 4. chronological execution sequence strip
     const seq = a.recent_calls || [];
     const seqEl = $("sequenceStrip");
     if (!seq.length) {
@@ -329,9 +327,7 @@
     renderGraphs();
   });
 
-  // ------------------------------------------------------------------
-  // Google Auth Status & Real Sign Out
-  // ------------------------------------------------------------------
+  // google auth status and sign out
   function renderCalStatus(cal) {
     if (!cal) return;
     if (cal.google_connected) {
@@ -391,9 +387,7 @@
     }
   }
 
-  // ------------------------------------------------------------------
-  // Calendar Display
-  // ------------------------------------------------------------------
+  // calendar event display
   function fmtMins(m) {
     const n = Number(m);
     if (n === 0) return "0m";
@@ -466,9 +460,7 @@
     }
   }
 
-  // ------------------------------------------------------------------
-  // Multi-File Upload & Quick Demos
-  // ------------------------------------------------------------------
+  // multi-file upload and quick demos
   function renderSelectedFiles() {
     if (!state.files.length) {
       selectedFilesList.classList.add("hidden");
@@ -565,9 +557,7 @@
     });
   });
 
-  // ------------------------------------------------------------------
-  // Live Agent Streaming & Trace
-  // ------------------------------------------------------------------
+  // live agent sse stream and trace rendering
   function summarizeResult(name, res) {
     if (!res || typeof res !== "object") return String(res ?? "");
     if (res.ok === false || res.is_valid === false) return `${res.error_code || "ERROR"}: ${res.error || "Failed"}`;
