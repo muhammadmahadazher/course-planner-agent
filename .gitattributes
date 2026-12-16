@@ -1,4 +1,9 @@
-# Ensure portable cross-platform line endings for launchers
+# Ensure portable cross-platform line endings for launchers & binaries
 *.sh text eol=lf
 *.bat text eol=crlf
 *.py text eol=lf
+*.pdf binary
+*.docx binary
+*.doc binary
+*.png binary
+*.jpg binary
