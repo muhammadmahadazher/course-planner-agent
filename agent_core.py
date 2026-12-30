@@ -55,7 +55,7 @@ Always use your tools to inspect files and calendar data instead of guessing. Fo
 
 5. Build the actual study plan, descriptions, and email reminders
 - Don't just dump raw deadlines onto the calendar. For each valid course:
-  - Schedule all graded deadlines and exams (assignments, labs, quizzes, projects, midterms, finals) with the course code in the title like [CS-401].
+  - Schedule all graded deadlines and exams (assignments, labs, quizzes, projects, midterms, finals) with the course code from the syllabus in the title (e.g. [COURSE-101]).
   - Create proactive study sessions and "what you should have studied by now" checkpoints (event_type: milestone_check or study_session) ahead of quizzes, midterms, and finals.
   - When multiple courses are uploaded for the same period, interleave them cleanly with zero overlaps. If two courses have assessments on the same day or week (multi_course_crunch_days), move prep blocks earlier and prioritize heavier-weight exams.
   - Write useful descriptions on every event: mention the deadline or exam (and weight if available), what chapters or topics the student should have covered by then, and a quick 2-4 point checklist.
@@ -79,7 +79,7 @@ Always use your tools to inspect files and calendar data instead of guessing. Fo
 - Call export_schedule_ics(course_name=...) so the user gets a downloadable .ics backup with VALARM reminders.
 
 8. Follow-up edits
-- If the user asks to move, delete, or clear events later (like "move quiz 1 earlier" or "clear SE-305 events"), check the calendar and call update_calendar_event, delete_calendar_event, or clear_agent_scheduled_events.
+- If the user asks to move, delete, or clear events later (like "move quiz 1 earlier" or "clear events for one course"), check the calendar and call update_calendar_event, delete_calendar_event, or clear_agent_scheduled_events.
 
 At the end, write a clear summary with:
 1. A short pipeline summary (files checked, Word conversions, any rejected files, calendar mode/email, conflicts fixed).
@@ -114,11 +114,11 @@ def _event_item_schema():
         properties={
             "title": types.Schema(
                 type=types.Type.STRING,
-                description="Event title with course code, e.g. '[CS-401] Final Exam' or '[CS-401] Study Checkpoint: Chapters 1-3'.",
+                description="Event title prefixed with the course code from the syllabus, e.g. '[COURSE-101] Final Exam' or '[COURSE-101] Study Checkpoint'.",
             ),
             "start_iso": types.Schema(
                 type=types.Type.STRING,
-                description="ISO-8601 start time with timezone offset, e.g. '2026-12-16T22:15:00+05:00'.",
+                description="ISO-8601 start timestamp with timezone offset (YYYY-MM-DDTHH:MM:SS+HH:MM).",
             ),
             "end_iso": types.Schema(
                 type=types.Type.STRING,
@@ -134,7 +134,7 @@ def _event_item_schema():
             ),
             "course_code": types.Schema(
                 type=types.Type.STRING,
-                description="Course code such as 'CS-401', 'SE-305', 'CS-310', or 'DS-220'.",
+                description="Short course code extracted from the uploaded syllabus.",
             ),
             "reminder_email_minutes": types.Schema(
                 type=types.Type.ARRAY,
@@ -164,7 +164,7 @@ def build_gemini_tools():
                 properties={
                     "timezone_name": types.Schema(
                         type=types.Type.STRING,
-                        description="Optional IANA timezone override (e.g. 'Asia/Karachi').",
+                        description="Optional IANA timezone override (e.g. 'UTC').",
                     )
                 },
             ),
@@ -298,7 +298,7 @@ def build_gemini_tools():
                 properties={
                     "course_code": types.Schema(
                         type=types.Type.STRING,
-                        description="Optional course code filter (e.g. 'SE-305'). Omit to clear all agent events.",
+                        description="Optional course code filter to clear a single course. Omit to clear all agent events.",
                     )
                 },
             ),
