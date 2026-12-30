@@ -14,6 +14,7 @@ _ROOT_DIR = Path(__file__).resolve().parent
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
+# backend helpers live in services/ so all agent prompt, tools, and loop logic stay in this single file
 from services.calendar_service import CalendarManager
 from services.config import AppConfig, config as default_config
 from services.documents import (
@@ -25,10 +26,11 @@ from services.documents import (
 )
 from services.scheduler import analyze_schedule_and_conflicts, get_zone
 
+# optional callback used by the web server to stream live trace updates over sse
 EventCallback = Callable[[dict[str, Any]], None]
 
 
-# main instructions for the gemini agent
+# system instructions sent to gemini on every turn so it knows the full workflow and when to pick each tool
 SYSTEM_PROMPT = """You are Course Planner AI, an agent that helps students turn course syllabi into an organized Google Calendar study schedule with reminders.
 
 Keep in mind that normal university syllabi only list course topics, lectures, assignments, quizzes, projects, and exam dates. They will not mention email reminders, study sessions, or file conversion — figuring all of that out is your job.
@@ -88,7 +90,7 @@ At the end, write a clear summary with:
 """
 
 
-# maps each tool name to a category for the live call graph
+# maps each of the 13 tool names to a bucket (document, calendar, planning) for the live call graph
 TOOL_CATEGORY_MAP: dict[str, str] = {
     "inspect_uploaded_file": "document",
     "convert_word_to_pdf": "document",
@@ -106,6 +108,8 @@ TOOL_CATEGORY_MAP: dict[str, str] = {
 }
 
 
+# json parameter schema shared by analyze_schedule_and_conflicts and create_calendar_events_batch
+# this only tells gemini what fields each event object needs (not hardcoded event data)
 def _event_item_schema():
     from google.genai import types
 
@@ -151,11 +155,12 @@ def _event_item_schema():
     )
 
 
+# declares all 13 tools exposed to gemini function calling (actual execution happens in tool executor below)
 def build_gemini_tools():
-    # all 13 tools exposed to gemini function calling
     from google.genai import types
 
     declarations = [
+        # tool 1/13 (planning): fetch current date, time, timezone, and 1-min test anchor
         types.FunctionDeclaration(
             name="get_current_datetime",
             description="Get current local date, time, day of week, calendar timezone, and recommended 1-minute demo start/end anchor.",
@@ -169,6 +174,7 @@ def build_gemini_tools():
                 },
             ),
         ),
+        # tool 2/13 (document): validate file extension, size, encryption, and real binary header before reading
         types.FunctionDeclaration(
             name="inspect_uploaded_file",
             description="Validate an uploaded file using magic-byte checks, file size, encryption check, and format detection. Always call this first.",
@@ -178,6 +184,7 @@ def build_gemini_tools():
                 required=["file_id"],
             ),
         ),
+        # tool 3/13 (document): mandatory word-to-pdf conversion whenever a .docx or .doc syllabus is uploaded
         types.FunctionDeclaration(
             name="convert_word_to_pdf",
             description="Convert a validated .docx or .doc file into a PDF before reading it. Returns converted_pdf_file_id.",
@@ -187,6 +194,7 @@ def build_gemini_tools():
                 required=["file_id"],
             ),
         ),
+        # tool 4/13 (document): read text and syllabus tables from a validated or converted pdf
         types.FunctionDeclaration(
             name="extract_pdf_text",
             description="Extract text and tables from a validated PDF file. Refuses unconverted Word files and flags scanned PDFs.",
@@ -196,6 +204,7 @@ def build_gemini_tools():
                 required=["file_id"],
             ),
         ),
+        # tool 5/13 (document): gemini vision ocr fallback if extract_pdf_text flags a scanned image-only pdf
         types.FunctionDeclaration(
             name="extract_scanned_pdf_with_gemini",
             description="Vision OCR fallback when extract_pdf_text flags is_scanned_pdf=true.",
@@ -205,11 +214,13 @@ def build_gemini_tools():
                 required=["file_id"],
             ),
         ),
+        # tool 6/13 (calendar): check whether live google calendar oauth or local sandbox mode is active
         types.FunctionDeclaration(
             name="get_calendar_status",
             description="Check if Google Calendar is connected, get the signed-in email, timezone, and active mode (google_calendar or sandbox).",
             parameters=types.Schema(type=types.Type.OBJECT, properties={}),
         ),
+        # tool 7/13 (calendar): read existing busy events in the planned date range to avoid double-booking
         types.FunctionDeclaration(
             name="list_calendar_events",
             description="List existing calendar events between start_iso and end_iso to check busy slots and avoid double-booking.",
@@ -222,6 +233,7 @@ def build_gemini_tools():
                 required=["start_iso", "end_iso"],
             ),
         ),
+        # tool 8/13 (planning): check proposed schedule for overlaps, crunch days, past dates, and missing study prep
         types.FunctionDeclaration(
             name="analyze_schedule_and_conflicts",
             description="Check proposed events for overlaps with existing events, internal overlaps, multi-course crunch days, missing study prep, duplicates, and past dates. Always call before creating events.",
@@ -241,6 +253,7 @@ def build_gemini_tools():
                 required=["proposed_events"],
             ),
         ),
+        # tool 9/13 (calendar): write all validated events with checklist descriptions and email/popup reminders
         types.FunctionDeclaration(
             name="create_calendar_events_batch",
             description="Create all validated events on the calendar with descriptions, colors, duplicate checks, and email/popup reminders.",
@@ -256,6 +269,7 @@ def build_gemini_tools():
                 required=["events"],
             ),
         ),
+        # tool 10/13 (calendar): reschedule or edit an existing event when the user sends a follow-up prompt
         types.FunctionDeclaration(
             name="update_calendar_event",
             description="Update or reschedule an existing calendar event by event_id.",
@@ -281,6 +295,7 @@ def build_gemini_tools():
                 required=["event_id"],
             ),
         ),
+        # tool 11/13 (calendar): remove one specific calendar event by id
         types.FunctionDeclaration(
             name="delete_calendar_event",
             description="Delete a single calendar event by event_id.",
@@ -290,6 +305,7 @@ def build_gemini_tools():
                 required=["event_id"],
             ),
         ),
+        # tool 12/13 (calendar): bulk-remove events previously scheduled by this agent (all or filtered by course)
         types.FunctionDeclaration(
             name="clear_agent_scheduled_events",
             description="Remove events previously scheduled by this agent, optionally filtered by course_code.",
@@ -303,6 +319,7 @@ def build_gemini_tools():
                 },
             ),
         ),
+        # tool 13/13 (planning): export scheduled events to a downloadable .ics calendar backup with reminders
         types.FunctionDeclaration(
             name="export_schedule_ics",
             description="Export scheduled course events into a downloadable .ics file with VALARM email reminders.",
@@ -344,6 +361,7 @@ class AgentAnalyticsTracker:
         self.per_model_calls: dict[str, int] = {}
         self.recent_calls: list[dict[str, Any]] = []
 
+    # logs each gemini api call, latency, and token usage for the live call graph
     def record_llm_call(
         self,
         *,
@@ -377,6 +395,7 @@ class AgentAnalyticsTracker:
         if len(self.recent_calls) > 80:
             self.recent_calls = self.recent_calls[-80:]
 
+    # logs each tool call, category, and latency for the live call graph
     def record_tool_call(
         self,
         *,
@@ -403,6 +422,7 @@ class AgentAnalyticsTracker:
         if len(self.recent_calls) > 80:
             self.recent_calls = self.recent_calls[-80:]
 
+    # returns a serializable summary snapshot streamed to the frontend charts
     def snapshot(self) -> dict[str, Any]:
         total_calls = sum(self.category_counts.values())
         per_tool_stats = []
@@ -433,7 +453,7 @@ class AgentAnalyticsTracker:
         }
 
 
-# dispatches gemini tool calls to the backend helpers in services/
+# executes whichever tool gemini requested and routes it to services/documents.py, services/scheduler.py, or services/calendar_service.py
 class ToolExecutor:
     def __init__(
         self,
@@ -471,8 +491,10 @@ class ToolExecutor:
                 return [dict(item) for item in parsed if isinstance(item, dict)]
         return []
 
+    # central tool dispatcher called once per function_call returned by gemini
     def execute(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
+            # tool 1/13 execution: compute current local time and 1-min test window
             if tool_name == "get_current_datetime":
                 status = self.calendar_manager.get_status(self.calendar_mode)
                 tz_name = (args.get("timezone_name") or "").strip() or status["timezone"]
@@ -494,12 +516,14 @@ class ToolExecutor:
                     "note": "For a 1-minute live test, place all events between recommended_1min_demo_start_iso and recommended_1min_demo_end_iso with reminder_email_minutes=[1].",
                 }
 
+            # tool 2/13 execution: validate file format, size, encryption, and magic bytes (services/documents.py)
             if tool_name == "inspect_uploaded_file":
                 res = inspect_uploaded_file(self.file_registry, str(args.get("file_id", "")))
                 if not res.get("is_valid"):
                     self.metrics["file_rejected"] = True
                 return res
 
+            # tool 3/13 execution: convert word .docx/.doc to pdf before ingestion (services/documents.py)
             if tool_name == "convert_word_to_pdf":
                 res = convert_word_to_pdf(self.file_registry, str(args.get("file_id", "")))
                 if res.get("ok") and not res.get("already_pdf"):
@@ -507,9 +531,11 @@ class ToolExecutor:
                     self.metrics["converted_pdf_file_id"] = res.get("converted_pdf_file_id")
                 return res
 
+            # tool 4/13 execution: extract raw text and tables from validated/converted pdf (services/documents.py)
             if tool_name == "extract_pdf_text":
                 return extract_pdf_text(self.file_registry, str(args.get("file_id", "")))
 
+            # tool 5/13 execution: ocr fallback using gemini vision for scanned image pdfs (services/documents.py)
             if tool_name == "extract_scanned_pdf_with_gemini":
                 return extract_scanned_pdf_with_gemini(
                     self.file_registry,
@@ -518,11 +544,13 @@ class ToolExecutor:
                     model_name=self.model_name,
                 )
 
+            # tool 6/13 execution: read active calendar backend status and timezone (services/calendar_service.py)
             if tool_name == "get_calendar_status":
                 status = self.calendar_manager.get_status(self.calendar_mode)
                 self.metrics["calendar_mode_used"] = status["mode"]
                 return {"ok": True, **status}
 
+            # tool 7/13 execution: fetch existing calendar events so we can check conflicts (services/calendar_service.py)
             if tool_name == "list_calendar_events":
                 res = self.calendar_manager.list_events(
                     start_iso=str(args.get("start_iso", "")),
@@ -534,6 +562,7 @@ class ToolExecutor:
                     self.metrics["calendar_mode_used"] = res.get("mode")
                 return res
 
+            # tool 8/13 execution: check overlaps, crunch days, and missing prep blocks (services/scheduler.py)
             if tool_name == "analyze_schedule_and_conflicts":
                 proposed = self._coerce_event_list(args.get("proposed_events"))
                 is_1min = bool(args.get("is_1min_demo", False))
@@ -567,6 +596,7 @@ class ToolExecutor:
                 self.metrics["conflicts_detected"] = max(self.metrics["conflicts_detected"], conflicts_found)
                 return res
 
+            # tool 9/13 execution: create events with email/popup reminders and duplicate protection (services/calendar_service.py)
             if tool_name == "create_calendar_events_batch":
                 events = self._coerce_event_list(args.get("events"))
                 res = self.calendar_manager.create_events_batch(
@@ -582,6 +612,7 @@ class ToolExecutor:
                     )
                 return res
 
+            # tool 10/13 execution: edit or move an existing calendar event (services/calendar_service.py)
             if tool_name == "update_calendar_event":
                 return self.calendar_manager.update_event(
                     event_id=str(args.get("event_id", "")),
@@ -594,18 +625,21 @@ class ToolExecutor:
                     requested_mode=self.calendar_mode,
                 )
 
+            # tool 11/13 execution: delete one calendar event by id (services/calendar_service.py)
             if tool_name == "delete_calendar_event":
                 return self.calendar_manager.delete_event(
                     event_id=str(args.get("event_id", "")),
                     requested_mode=self.calendar_mode,
                 )
 
+            # tool 12/13 execution: clear agent-created events (optionally for one course) (services/calendar_service.py)
             if tool_name == "clear_agent_scheduled_events":
                 return self.calendar_manager.clear_agent_events(
                     course_code=args.get("course_code"),
                     requested_mode=self.calendar_mode,
                 )
 
+            # tool 13/13 execution: write scheduled events into a downloadable .ics file (services/calendar_service.py)
             if tool_name == "export_schedule_ics":
                 res = self.calendar_manager.export_agent_events_ics(
                     course_name=str(args.get("course_name", "Course_Plan")),
@@ -620,6 +654,7 @@ class ToolExecutor:
             return {"ok": False, "error": f"Tool '{tool_name}' failed: {exc}"}
 
 
+# helper utilities for trace formatting and extracting gemini function calls from response parts
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -648,6 +683,7 @@ def _truncate_for_trace(data: Any, max_str_len: int = 1200) -> Any:
     return data
 
 
+# splits one gemini response message into thoughts, plain text, and requested function_call objects
 def _extract_part_text_and_calls(content: Any) -> tuple[list[str], list[str], list[Any]]:
     thoughts: list[str] = []
     texts: list[str] = []
@@ -668,7 +704,7 @@ def _extract_part_text_and_calls(content: Any) -> tuple[list[str], list[str], li
     return thoughts, texts, calls
 
 
-# main multi-turn agent loop
+# main multi-turn agent controller (runs the observe -> reason -> call tool -> observe loop)
 class CoursePlannerAgent:
     def __init__(
         self,
@@ -864,6 +900,8 @@ class CoursePlannerAgent:
         history = self._sessions.setdefault(resolved_session_id, [])
         history.append(types.Content(role="user", parts=[types.Part.from_text(text=composed_prompt)]))
 
+        # create the tool executor and configure gemini with the system prompt and all 13 tool declarations
+        # automatic_function_calling is disabled so our loop below can execute, time, and stream each tool call live
         executor = ToolExecutor(
             file_registry=self.file_registry,
             calendar_manager=calendar_manager_override or self.calendar_manager,
@@ -884,7 +922,9 @@ class CoursePlannerAgent:
         run_started = time.perf_counter()
 
         try:
+            # multi-turn agent loop: ask gemini what to do next, run requested tools, feed results back
             for turn in range(1, self.cfg.max_agent_turns + 1):
+                # step a: send current conversation history + tool results to gemini
                 turn_start = time.perf_counter()
                 response, used_model, was_fallback = self._call_gemini_with_retry(
                     client=client,
@@ -894,7 +934,7 @@ class CoursePlannerAgent:
                 )
                 llm_ms = int((time.perf_counter() - turn_start) * 1000)
 
-                # log gemini call and token count for the live chart
+                # step b: record gemini api call timing and token usage for the live chart
                 usage = getattr(response, "usage_metadata", None)
                 p_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
                 o_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
@@ -932,6 +972,7 @@ class CoursePlannerAgent:
                         "analytics": {"run": run_analytics.snapshot(), "session": self.session_analytics.snapshot()},
                     }
 
+                # step c: save gemini's message to history and inspect whether it asked for tool calls
                 model_content = candidates[0].content
                 history.append(model_content)
 
@@ -941,7 +982,7 @@ class CoursePlannerAgent:
                 elif texts and calls:
                     emit("thought", turn, content="\n".join(texts).strip(), duration_ms=llm_ms)
 
-                # no more tool calls means the agent is ready to answer
+                # step d: exit condition, if gemini returned no function_calls then its text is the final answer
                 if not calls:
                     final_text = "\n".join(texts).strip() or (getattr(response, "text", None) or "").strip()
                     emit("final_response", turn, content=final_text, duration_ms=llm_ms)
@@ -954,7 +995,7 @@ class CoursePlannerAgent:
                         "analytics": {"run": run_analytics.snapshot(), "session": self.session_analytics.snapshot()},
                     }
 
-                # run every tool gemini asked for and pass the results back
+                # step e: execute every tool call gemini requested via the tool executor and send results back in history
                 response_parts: list[Any] = []
                 for call in calls:
                     t_name = str(getattr(call, "name", ""))
@@ -982,6 +1023,7 @@ class CoursePlannerAgent:
 
                     response_parts.append(types.Part.from_function_response(name=t_name, response=tool_result))
 
+                # feed all tool results back to gemini so the next turn can observe them and decide what to do next
                 history.append(types.Content(role="user", parts=response_parts))
 
             warn_msg = (
